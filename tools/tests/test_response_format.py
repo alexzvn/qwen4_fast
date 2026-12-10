@@ -81,6 +81,12 @@ class Extractor(unittest.TestCase):
         self.assertEqual(extract('Note [1 see below\n{"a": 1}', "object"), '{"a": 1}')
         self.assertEqual(extract('{"a": [1}  {"b": 2}', "object"), '{"b": 2}')
 
+    def test_broken_answer_does_not_yield_a_nested_fragment(self) -> None:
+        # A valid object inside an answer that does not parse is not the answer.
+        self.assertIsNone(extract('{"items": [{"a": 1}, {"b": 2},]}', "object"))
+        self.assertIsNone(extract('```json\n{"data": {"id": "l2", "name": "Muốn mua"},}\n```', "object"))
+        self.assertIsNone(extract('{"reply": "ok", "meta": {"k": 1}, "tags": ["a" "b"]}', "object"))
+
     def test_no_json_or_cut_off_json_gives_none(self) -> None:
         self.assertIsNone(extract("Tôi không chắc.", "object"))
         self.assertIsNone(extract("", "object"))

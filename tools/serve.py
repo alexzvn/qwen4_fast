@@ -587,25 +587,57 @@ def _json_cut_short(text: str, pos: int) -> bool:
     return True
 
 
+# A JSON string (closed, or running to the end of the text) or one bracket.
+_JSON_SPAN_TOKEN_RE = re.compile(r'"(?:[^"\\]|\\.)*(?:"|\\?\Z)|[\[\]{}]', re.S)
+# Unclosed brackets stepped over before giving up on a reply. Each costs a scan to the end of the text;
+# closed spans are skipped whole and need no limit.
+_JSON_MAX_UNCLOSED = 64
+
+
+def _balanced_end(text: str, start: int) -> int:
+    """Index just past the bracket closing the one at `start` (kinds not matched, strings skipped), or -1 if none does."""
+    depth = 0
+    for m in _JSON_SPAN_TOKEN_RE.finditer(text, start):
+        ch = m.group()
+        if ch in "{[":
+            depth += 1
+        elif ch in "}]":
+            depth -= 1
+            if depth == 0:
+                return m.end()
+    return -1
+
+
 def _first_json_value(text: str, want: Optional[str]) -> Optional[str]:
     """Source text of the first top-level JSON object/array in `text` that parses (`want` restricts the kind)."""
     decoder = json.JSONDecoder()
     pos = 0
-    while True:
+    unclosed = 0
+    while unclosed <= _JSON_MAX_UNCLOSED:
         m = _JSON_START_RE.search(text, pos)
         if m is None:
             return None
         start = m.start()
         try:
             _val, end = decoder.raw_decode(text, start)
+        except RecursionError:
+            return None  # nested deeper than the parser goes: not an answer anyone can use
         except json.JSONDecodeError as e:
             if _json_cut_short(text, e.pos):
                 return None  # a truncated answer: whatever follows is nested in it, not top-level
-            pos = start + 1  # prose bracket or broken JSON: the answer may start at a later bracket
+            end = _balanced_end(text, start)
+            if end > 0:
+                # Closed but not JSON: a broken answer or a prose `{...}`. What it holds is nested in it, never
+                # the answer itself, so skip all of it.
+                pos = end
+            else:
+                pos = start + 1  # a stray `{x` in prose: the answer may start at a later bracket
+                unclosed += 1
             continue
         if want is None or (text[start] == "{") == (want == "object"):
             return text[start:end]
         pos = end  # a whole value of the other kind: what it holds is nested, not top-level
+    return None
 
 
 def extract_json_text(text: str, want: Optional[str] = None) -> Optional[str]:
@@ -848,7 +880,8 @@ class EngineWorker:
                     proc.kill()
             try:
                 assert proc.stdin is not None
-                proc.stdin.close()  # drops text a dead engine never read, so nothing retries the write later
+                with self._write_mu:  # no writer may be mid-write on the stream being closed
+                    proc.stdin.close()  # drops text a dead engine never read, so nothing retries the write later
             except (OSError, ValueError):
                 pass
 
