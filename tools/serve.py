@@ -588,25 +588,24 @@ def extract_json_text(text: str, want: Optional[str] = None) -> Optional[str]:
 
     One candidate is tried and it must parse whole, so a value nested in a broken answer is never returned:
       1. the whole reply;
-      2. else, when the reply has a code fence, the body of its first fence (later fences and the text around
-         it are not looked at);
-      3. else the text from the first bracket of the reply (`{` or `[`) to the last closing bracket of that
-         kind. Nothing can enclose a value that starts at the first bracket, so an object inside an array of
-         the wrong kind (`[{"a": 1}]` when an object is wanted) is not returned either.
+      2. else, when a code fence comes before any `{` or `[` of the reply, the body of that fence (later
+         fences and the text around it are not looked at). A fence after a bracket may sit inside the answer
+         or follow it, so it is not used;
+      3. else, when a kind is wanted, the text from the first bracket of the reply (`{` or `[`) to the last
+         closing bracket of that kind. Nothing can enclose a value that starts at the first bracket, so an
+         object inside an array of the wrong kind (`[{"a": 1}]` when an object is wanted) is not returned.
     """
     s = text.strip()
     whole = _json_of_kind(s, want)
     if whole is not None:
         return whole
+    opens = [i for i in (s.find("{"), s.find("[")) if i >= 0]
+    start = min(opens) if opens else -1
     fence = _JSON_FENCE_OPEN_RE.search(s)
-    if fence is not None:
+    if fence is not None and (start < 0 or fence.start() < start):
         close = s.find("```", fence.end())
         return _json_of_kind(s[fence.end():close if close >= 0 else len(s)].strip(), want)
-    opens = [i for i in (s.find("{"), s.find("[")) if i >= 0]
-    if not opens:
-        return None
-    start = min(opens)
-    if want is not None and (s[start] == "{") != (want == "object"):
+    if want is None or start < 0 or (s[start] == "{") != (want == "object"):
         return None
     end = s.rfind("}" if s[start] == "{" else "]")
     if end < start:

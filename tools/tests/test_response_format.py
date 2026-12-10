@@ -64,20 +64,32 @@ class Extractor(unittest.TestCase):
         self.assertEqual(extract("[1, 2]", "array"), "[1, 2]")
         self.assertEqual(extract('"just a string"'), '"just a string"')
 
-    def test_fenced_answer_is_found_whatever_surrounds_the_fence(self) -> None:
+    def test_fenced_answer_is_found_when_no_bracket_comes_before_the_fence(self) -> None:
         self.assertEqual(extract('```\n[{"a": 1}]\n```\ntrailing', "array"), '[{"a": 1}]')
-        self.assertEqual(extract('Theo mẫu {id, name}:\n```json\n{"id": "l1"}\n```\nXem thêm {B3} và [1].', "object"), '{"id": "l1"}')
+        self.assertEqual(extract('Kết quả:\n```json\n{"id": "l1"}\n```\nXem thêm {B3} và [1].', "object"), '{"id": "l1"}')
+        self.assertEqual(extract('Đây:\n```json\n[1, 2]\n```'), "[1, 2]")
         self.assertEqual(extract('```json\r\n{"id": "l1"}\r\n```', "object"), '{"id": "l1"}')
         self.assertEqual(extract('```json {"id": "l1"}```', "object"), '{"id": "l1"}')
         # The closing fence was never written.
         self.assertEqual(extract('```json\n{"id": "l1"}\n', "object"), '{"id": "l1"}')
+
+    def test_fence_after_a_bracket_is_not_taken_as_the_answer(self) -> None:
+        # The fence may follow the answer or sit inside it; brackets before it may be prose. None either way.
+        self.assertIsNone(extract('Theo mẫu {id, name}:\n```json\n{"id": "l1"}\n```', "object"))
+        self.assertIsNone(extract(
+            '{"data": {"id": "l2", "name": "Muốn mua"}}\nVí dụ khác:\n```json\n{"id": "l9"}\n```', "object"))
+        self.assertIsNone(extract('{"data": {"id": "l2"},}\n```json\n{"x": 1}\n```', "object"))
+        self.assertIsNone(extract('{"reply": "Dùng:\n```json\n{"a": 1}\n```\nnhé", "ok": true}', "object"))
 
     def test_unfenced_answer_is_found_between_prose_without_brackets(self) -> None:
         text = '{"note": "use } and ] and \\" freely", "ok": true}'
         self.assertEqual(extract("Result: " + text + " done", "object"), text)
         self.assertEqual(extract('Đây là kết quả:\n{"id": "l1"}\nHy vọng giúp ích!', "object"), '{"id": "l1"}')
         self.assertEqual(extract("Các nhãn: [1, 2]. Hết", "array"), "[1, 2]")
-        self.assertEqual(extract('x {"a": 1} y'), '{"a": 1}')
+
+    def test_without_a_wanted_kind_only_the_whole_reply_or_a_fence_counts(self) -> None:
+        self.assertIsNone(extract('x {"a": 1} y'))
+        self.assertIsNone(extract('Theo [1]: {"a": 1}'))
 
     def test_value_inside_a_value_of_the_other_kind_gives_none(self) -> None:
         self.assertIsNone(extract('[{"a": 1}]', "object"))
