@@ -28,6 +28,11 @@
 #include <iostream>
 #include <sstream>
 #include <thread>
+#include <condition_variable>
+#include <deque>
+#include <memory>
+#include <mutex>
+#include <random>
 #ifdef _WIN32
 #define fseeko _fseeki64
 #define ftello _ftelli64
@@ -263,6 +268,82 @@ static inline bool alloc_numa_interleaved_mapped(uint8_t** out_host, size_t byte
 #endif
     return cudaHostAlloc(out_host, bytes, cudaHostAllocMapped) == cudaSuccess;
 }
+
+// ============================================================================
+// Parallel slots: live <-> parked state exchange + resumable generation session
+// ============================================================================
+// For every buffer pair (a[j], b[j]): bytes [0, n_swap) are exchanged in place and bytes [n_swap, n_total)
+// are copied a -> b (a_to_b != 0) or b -> a. Byte counts are multiples of 4; buffers are 16-byte aligned.
+// Grid: dim3(ceil(n_total / 4096), n_bufs), Block: (256), 16 bytes per thread
+__global__ void __launch_bounds__(256) k_slot_xfer(
+    uint8_t* const* __restrict__ a_ptrs,
+    uint8_t* const* __restrict__ b_ptrs,
+    size_t n_swap, size_t n_total, int a_to_b
+) {
+    size_t off = ((size_t)blockIdx.x * 256 + threadIdx.x) * 16;
+    if (off >= n_total) return;
+    uint32_t* a = reinterpret_cast<uint32_t*>(a_ptrs[blockIdx.y] + off);
+    uint32_t* b = reinterpret_cast<uint32_t*>(b_ptrs[blockIdx.y] + off);
+    #pragma unroll
+    for (int w = 0; w < 4; ++w) {
+        size_t o = off + (size_t)w * 4;
+        if (o < n_swap) {
+            uint32_t t = a[w]; a[w] = b[w]; b[w] = t;
+        } else if (o < n_total) {
+            if (a_to_b) b[w] = a[w]; else a[w] = b[w];
+        }
+    }
+}
+
+// Everything one sequence needs to continue after another sequence used the GPU: the request, the host-side
+// decode state, and (while parked) which VRAM region holds its device state.
+struct GenSession {
+    // Request
+    std::string id;
+    bool spec = false;              // DFlash2 / prompt-lookup speculative decode, else exact T=1 decode
+    bool use_prompt_lookup = false;
+    q4_sample::SampleConfig cfg;
+    std::vector<int64_t> prompt_ids, stop_ids;
+    int max_new = 0;
+
+    // Progress
+    enum Phase { PREFILL, DECODE, FINISHED };
+    Phase phase = PREFILL;
+    bool started = false;           // gen_begin() ran
+    bool use_sampling = false;
+    std::mt19937_64 rng;
+    int pf_p = 0;                   // start of the next prefill chunk
+    int64_t anchor = 0;             // last emitted token = first input of the next decode step
+    std::vector<int64_t> hist, out;
+    // Wave 4.5: 4-gram Multi-Slot Context Match + AIMD Adaptive Window (8 -> 16 -> 32 -> 64)!
+    // Zero regression on Prose/Code/JSON (starts at T=8, no 3-gram false triggers); 1,100-1,600+ tok/s on Code Edits!
+    struct PosRing { int p[4] = {-1, -1, -1, -1}; int n = 0; };
+    std::unordered_map<uint64_t, PosRing> ngram4_pos;
+    int pl_win = 8;                 // AIMD adaptive lookup window (8 -> 16 -> 32 -> 64 -> 128 on full accept!)
+    int steps = 0, total_acc = 0;
+
+    // Engine cursors while parked, and the parked VRAM region (-1 = state is live, or no state yet)
+    int cur_pos = 0, df_ctx_len = 0;
+    int park = -1;
+
+    // Wall-clock stats (include time spent parked while other slots ran)
+    double t_begin = 0.0, t_dec0 = 0.0, pf_sec = 1e-9, dec_sec = 1e-9, avg_accept = 1.0;
+
+    bool is_stop(int64_t t) const { return std::find(stop_ids.begin(), stop_ids.end(), t) != stop_ids.end(); }
+    static uint64_t hash4(int64_t a, int64_t b, int64_t c, int64_t d) {
+        uint64_t h = (uint64_t)a * 0x9E3779B97F4A7C15ULL;
+        h ^= (uint64_t)b * 0xBF58476D1CE4E5B9ULL;
+        h ^= (uint64_t)c * 0x94D049BB133111EBULL;
+        h ^= (uint64_t)d * 0x517CC1B727220A95ULL;
+        return h;
+    }
+    void insert4(int idx) {
+        if (idx < 3) return;
+        auto& ring = ngram4_pos[hash4(hist[idx-3], hist[idx-2], hist[idx-1], hist[idx])];
+        ring.p[ring.n & 3] = idx;
+        ring.n++;
+    }
+};
 
 // ============================================================================
 // Main Multi-Arch Qwen4 IQ Engine
@@ -540,6 +621,23 @@ struct Qwen4IQEngine {
     int df_ctx_len = 0;
     int vram_experts = 0;
     int total_experts = NUM_LAYERS * NUM_EXPERTS;
+
+    // Parallel slots: the live buffers above always hold exactly one sequence (CUDA graphs bake their
+    // addresses); the other n_slots-1 sequences are parked in VRAM regions and exchanged in on a switch.
+    int  n_slots = 1;
+    bool allow_expert_offload = false;
+    struct XferGroup { int tab_off; int n_bufs; size_t fixed_bytes; size_t token_bytes; size_t group_bytes; };
+    std::vector<XferGroup> xfer_groups;   // bytes in use per buffer = fixed + tokens * token_bytes + idx_groups * group_bytes
+    struct SlotPark { uint8_t* slab = nullptr; uint8_t** d_tab = nullptr; bool used = false; };
+    std::vector<SlotPark> parks;
+    uint8_t** d_live_tab = nullptr;       // live buffer addresses, same order as every SlotPark::d_tab
+    size_t slot_park_bytes = 0;           // one sequence's state at max_seq tokens
+    size_t slot_fixed_bytes = 0;
+    double slot_token_bytes = 0.0;
+    GenSession* live_sess = nullptr;      // session whose state is in the live buffers
+    uint64_t slot_switches = 0;
+    double slot_switch_ms_sum = 0.0, slot_switch_ms_last = 0.0, slot_switch_ms_ema = 0.0;
+    bool pool_on = false;
 
     // ========================================================================
     // Universal Matrix Multiply Dispatcher (Wave 4.5: s8tc_packed + BF16-TC + cuBLAS BF16-TC!)
@@ -1131,17 +1229,20 @@ struct Qwen4IQEngine {
             kv_mode = req_kv_mode;
         } else {
             // Auto: pick BF16 <= 64K if >=20GB, else INT8 if fits with 100% experts (or <=128K on 12GB), else INT4!
+            // Every slot holds its own KV, so the tiers apply to the tokens of all slots together.
+            const long long kv_tokens = (long long)max_seq * n_slots;
             if (eff_total_b >= (20ULL << 30)) {
-                if (max_seq <= 65536) kv_mode = 0;
-                else if (max_seq <= 524544) kv_mode = 1;
+                if (kv_tokens <= 65536) kv_mode = 0;
+                else if (kv_tokens <= 524544) kv_mode = 1;
                 else kv_mode = 2;
             } else if (eff_total_b >= (10ULL << 30)) {
-                kv_mode = (max_seq <= 131072) ? 1 : 2;
+                kv_mode = (kv_tokens <= 131072) ? 1 : 2;
             } else {
-                kv_mode = (max_seq <= 32768) ? 1 : 2; // 8 GB GPU tier: INT8 up to 32K, INT4 above 32K
+                kv_mode = (kv_tokens <= 32768) ? 1 : 2; // 8 GB GPU tier: INT8 up to 32K, INT4 above 32K
             }
         }
         allocate_states_and_scratch(!disable_wy && eff_total_b >= (7ULL << 30), eff_total_b < (20ULL << 30));
+        allocate_slot_parks();
 
         // 6. Auto-Resident Expert Placement (100% VRAM on >=16GB; Wave 9 Hybrid CPU+GPU + Adaptive Cache + DMA Prefill on <=12GB!)
         CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
@@ -1168,6 +1269,25 @@ struct Qwen4IQEngine {
             if (!gtype_supports_hybrid(layers[l].gu_type) || !gtype_supports_hybrid(layers[l].dn_type)) {
                 all_hybrid = false;
             }
+        }
+        // Parallel slots must not silently push experts out of VRAM: that turns every decode step into CPU/UVA MoE.
+        if (n_slots > 1 && all_exp_aligned_bytes > avail_for_exp) {
+            const size_t parked_b = (size_t)(n_slots - 1) * slot_park_bytes;
+            const size_t deficit  = all_exp_aligned_bytes - avail_for_exp;
+            const bool slots_cause = (all_exp_aligned_bytes <= avail_for_exp + parked_b);
+            fprintf(stderr, "[slots] --slots %d x %d tokens parks %.2f GiB of sequence state; experts need %.2f GiB, %.2f GiB is left (short by %.2f GiB)\n",
+                    n_slots, max_seq, parked_b / 1073741824.0, all_exp_aligned_bytes / 1073741824.0,
+                    avail_for_exp / 1073741824.0, deficit / 1073741824.0);
+            if (slots_cause && !allow_expert_offload) {
+                // KV + index bytes scale with tokens in all n_slots regions (live + parked).
+                long fit_ctx = (long)max_seq - (long)std::ceil((double)deficit / ((double)n_slots * slot_token_bytes)) - 256;
+                fit_ctx = (fit_ctx / 1024) * 1024;
+                if (fit_ctx >= 1024) fprintf(stderr, "[slots] all experts stay resident with --slot-ctx %ld or less\n", fit_ctx);
+                fprintf(stderr, "ERROR: --slots %d would force expert offload out of VRAM. Lower --slot-ctx or --slots, use a smaller KV (--kv int8 / int4), or pass --allow-expert-offload to accept the slow offload path.\n", n_slots);
+                std::exit(1);
+            }
+            fprintf(stderr, "[slots] WARNING: continuing with expert offload (%s)\n",
+                    slots_cause ? "--allow-expert-offload" : "experts do not fit on this GPU even with --slots 1");
         }
         bool want_hybrid = (all_exp_aligned_bytes > avail_for_exp) && all_hybrid;
         size_t stage_reserve = want_hybrid ? (2ULL * PF_STAGE_CAP * max_bsz_a + (4ULL << 20)) : 0ULL;
@@ -1404,6 +1524,12 @@ struct Qwen4IQEngine {
         }
         printf("Ready! max_seq=%d (%s KV, QSA-Top2048 INT8-TC) | VRAM used: %.2f / %.2f GiB (%.2f GiB free)\n",
                max_seq, kv_str, (total_b - free_b) / 1073741824.0, total_b / 1073741824.0, free_b / 1073741824.0);
+        printf("[slots] slots=%d slot_ctx=%d kv=%s per_slot_state_mib=%.1f fixed_mib=%.1f kv_bytes_per_token=%.0f total_state_mib=%.1f parked_regions=%d parked_mib=%.1f experts_resident=%d/%d expert_offload=%s vram_used_mib=%.0f vram_total_mib=%.0f\n",
+               n_slots, max_seq, kv_str, slot_park_bytes / 1048576.0, slot_fixed_bytes / 1048576.0, slot_token_bytes,
+               (double)n_slots * slot_park_bytes / 1048576.0, (int)parks.size(),
+               (double)parks.size() * slot_park_bytes / 1048576.0, vram_experts, total_experts,
+               (vram_experts == total_experts) ? "none" : (hybrid_offload ? "hybrid" : "uva"),
+               (total_b - free_b) / 1048576.0, total_b / 1048576.0);
 
         // Warm up cuBLAS BF16-TC + FP16-TC kernels during init() so the very first cold prefill pays ZERO JIT overhead!
         {
@@ -2788,17 +2914,187 @@ struct Qwen4IQEngine {
     // ========================================================================
     // High-Level Prefill & Generation Loops (nospec, dflash2, hybrid!)
     // ========================================================================
-    int64_t prefill(const std::vector<int64_t>& ids, std::mt19937_64* rng = nullptr) {
+    // ------------------------------------------------------------------------
+    // Parallel slots: parked regions + live <-> parked exchange
+    // ------------------------------------------------------------------------
+    // Sequence state = what reset_state() clears + what is indexed by position (QSA KV, indexer groups,
+    // DFlash2 ring) + the few device scalars a request uploads once. Everything else is per-step scratch.
+    void build_slot_layout(std::vector<uint8_t*>& live) {
+        xfer_groups.clear();
+        live.clear();
+        auto group = [&](size_t fixed, size_t per_token, size_t per_idx_group) {
+            xfer_groups.push_back({(int)live.size(), 0, fixed, per_token, per_idx_group});
+        };
+        auto put = [&](void* p) { live.push_back(reinterpret_cast<uint8_t*>(p)); xfer_groups.back().n_bufs++; };
+        static_assert(sizeof(TreeSpecIQ) % 4 == 0 && sizeof(SuffixHintIQ) % 4 == 0, "k_slot_xfer moves 4-byte words");
+
+        group(32 * 128 * 128 * sizeof(float), 0, 0);
+        for (int i = 0; i < 30; ++i) put(d_gdn_state[i]);
+        group(3 * GDN_QKV_DIM * sizeof(float), 0, 0);
+        for (int i = 0; i < 30; ++i) put(d_gdn_conv_state[i]);
+        group(9 * HC_DIM * sizeof(__nv_bfloat16), 0, 0);
+        put(d_ple_conv_state);
+        group(2 * sizeof(int64_t), 0, 0);
+        put(d_ple_prev);
+        group(3 * 128 * sizeof(__nv_bfloat16), 0, 0);
+        for (int q = 0; q < NUM_QSA_LAYERS; ++q) put(d_idx_tail[q]);
+        group(sizeof(int), 0, 0);
+        put(d_pos);
+        group(sizeof(int), 0, 0);
+        put(d_df_ctx_len);
+
+        const size_t kv_token = (kv_mode == 0) ? 2 * 256 * sizeof(__nv_bfloat16) : (kv_mode == 1 ? 2 * 256 : 2 * 128);
+        group(0, kv_token, 0);
+        for (int q = 0; q < NUM_QSA_LAYERS; ++q) { put(d_k_cache[q]); put(d_v_cache[q]); }
+        if (kv_mode != 0) {
+            group(0, 2 * 8 * sizeof(half), 0);
+            for (int q = 0; q < NUM_QSA_LAYERS; ++q) { put(d_k_scales[q]); put(d_v_scales[q]); }
+        }
+        group(0, 0, 128 * sizeof(int8_t));
+        for (int q = 0; q < NUM_QSA_LAYERS; ++q) put(d_idx_k_grp[q]);
+        group(0, 0, sizeof(float));
+        for (int q = 0; q < NUM_QSA_LAYERS; ++q) put(d_idx_k_sc[q]);
+
+        if (has_dflash) {
+            group((size_t)DF_SLIDING_WIN * 2 * 128 * sizeof(__nv_bfloat16), 0, 0);
+            for (int l = 0; l < DF_NUM_LAYERS; ++l) { put(d_df_k_cache[l]); put(d_df_v_cache[l]); }
+            group(sizeof(int64_t), 0, 0);
+            put(d_df_anchor);
+            group(sizeof(TreeSpecIQ), 0, 0);
+            put(d_tree_spec);
+            group(sizeof(float), 0, 0);
+            put(d_tree_temp);
+            group(sizeof(SuffixHintIQ), 0, 0);
+            put(d_suf_hint);
+        }
+    }
+
+    // Tokens of position-indexed state a sequence at `pos` may have written (the last verify block included).
+    int slot_state_tokens(int pos) const { return std::min(max_seq, pos + max_verify_T); }
+
+    size_t xfer_bytes(const XferGroup& g, int tokens) const {
+        return g.fixed_bytes + (size_t)tokens * g.token_bytes
+             + (size_t)std::min(max_groups, (tokens + 3) / 4) * g.group_bytes;
+    }
+
+    void allocate_slot_parks() {
+        std::vector<uint8_t*> live;
+        build_slot_layout(live);
+        slot_park_bytes = 0;
+        slot_fixed_bytes = 0;
+        slot_token_bytes = 0.0;
+        for (const auto& g : xfer_groups) {
+            slot_park_bytes  += (size_t)g.n_bufs * align256(xfer_bytes(g, max_seq));
+            slot_fixed_bytes += (size_t)g.n_bufs * g.fixed_bytes;
+            slot_token_bytes += (double)g.n_bufs * ((double)g.token_bytes + (double)g.group_bytes / 4.0);
+        }
+        if (n_slots <= 1) return;
+
+        CUDA_CHECK(cudaMalloc(&d_live_tab, live.size() * sizeof(uint8_t*)));
+        CUDA_CHECK(cudaMemcpy(d_live_tab, live.data(), live.size() * sizeof(uint8_t*), cudaMemcpyHostToDevice));
+        parks.resize(n_slots - 1);
+        std::vector<uint8_t*> tab(live.size());
+        for (int r = 0; r < (int)parks.size(); ++r) {
+            if (cudaMalloc(&parks[r].slab, slot_park_bytes) != cudaSuccess) {
+                fprintf(stderr, "ERROR: out of VRAM parking slot %d of %d (%.1f MiB per slot at %d tokens). Lower --slot-ctx or --slots.\n",
+                        r + 2, n_slots, slot_park_bytes / 1048576.0, max_seq);
+                std::exit(1);
+            }
+            size_t o = 0;
+            for (const auto& g : xfer_groups) {
+                for (int j = 0; j < g.n_bufs; ++j) {
+                    tab[g.tab_off + j] = parks[r].slab + o;
+                    o += align256(xfer_bytes(g, max_seq));
+                }
+            }
+            CUDA_CHECK(cudaMalloc(&parks[r].d_tab, tab.size() * sizeof(uint8_t*)));
+            CUDA_CHECK(cudaMemcpy(parks[r].d_tab, tab.data(), tab.size() * sizeof(uint8_t*), cudaMemcpyHostToDevice));
+        }
+    }
+
+    // Make `to` the sequence in the live buffers. The outgoing sequence (if any) is parked in the region
+    // `to` vacates, or in a free one when `to` has no device state yet: each buffer's common prefix is
+    // exchanged in place and the longer side's remainder is copied one way.
+    void slot_activate(GenSession* to) {
+        if (live_sess == to) return;
+        GenSession* from = live_sess;
+        live_sess = to;
+        const bool to_parked = (to->park >= 0);
+        if (from != nullptr) { from->cur_pos = cur_pos; from->df_ctx_len = df_ctx_len; }
+        int region = to->park;
+        if (region < 0 && from != nullptr) {
+            for (int r = 0; r < (int)parks.size() && region < 0; ++r) if (!parks[r].used) region = r;
+            if (region < 0) { fprintf(stderr, "FATAL: no free slot region (%d slots)\n", n_slots); std::exit(1); }
+        }
+        if (region >= 0) {
+            CUDA_CHECK(cudaStreamSynchronize(stream)); // the outgoing step's commit is not part of the switch cost
+            const double t0 = now_sec();
+            const int tok_a = (from != nullptr) ? slot_state_tokens(from->cur_pos) : 0;
+            const int tok_b = to_parked ? slot_state_tokens(to->cur_pos) : 0;
+            for (const auto& g : xfer_groups) {
+                const size_t na = (from != nullptr) ? xfer_bytes(g, tok_a) : 0;
+                const size_t nb = to_parked ? xfer_bytes(g, tok_b) : 0;
+                const size_t n_total = std::max(na, nb);
+                if (n_total == 0) continue;
+                dim3 grid((unsigned)((n_total + 4095) / 4096), (unsigned)g.n_bufs);
+                k_slot_xfer<<<grid, 256, 0, stream>>>(
+                    d_live_tab + g.tab_off, parks[region].d_tab + g.tab_off, std::min(na, nb), n_total, na > nb ? 1 : 0);
+            }
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            slot_switch_ms_last = (now_sec() - t0) * 1e3;
+            slot_switch_ms_sum += slot_switch_ms_last;
+            slot_switch_ms_ema = (slot_switches == 0) ? slot_switch_ms_last : (0.8 * slot_switch_ms_ema + 0.2 * slot_switch_ms_last);
+            slot_switches++;
+            parks[region].used = (from != nullptr);
+            if (from != nullptr) from->park = region;
+            to->park = -1;
+        }
+        if (to_parked) { cur_pos = to->cur_pos; df_ctx_len = to->df_ctx_len; }
+    }
+
+    // Drop a finished or cancelled session: its region (or the live buffers) is free at once, no GPU work.
+    void slot_release(GenSession* s) {
+        if (s->park >= 0) { parks[s->park].used = false; s->park = -1; }
+        if (live_sess == s) { live_sess = nullptr; pool_hold(false); }
+    }
+
+    // Hybrid CPU MoE pool on/off, without re-waking the workers on every decode step.
+    void pool_hold(bool on) {
+        on = on && hybrid_offload;
+        if (on != pool_on) { cpu_pool.set_active(on); pool_on = on; }
+    }
+
+    // ========================================================================
+    // Resumable Prefill & Generation Steps (nospec, dflash2, hybrid!)
+    // ========================================================================
+    // Start a session in the live buffers (slot_activate(&s) first).
+    void gen_begin(GenSession& s) {
+        s.use_sampling = (enable_sampling && s.cfg.temp > 0.0f);
+        s.rng.seed(s.cfg.seed);
+        s.t_begin = now_sec();
         reset_state();
-        int N = (int)ids.size();
         if (hybrid_offload) {
             memset(h_pf_prompt_hits, 0, sizeof(h_pf_prompt_hits));
         }
-        int df_win_start = std::max(0, N - DF_SLIDING_WIN);
-        for (int p = 0; p < N; p += pf_chunk) {
-            int B = std::min(pf_chunk, N - p);
-            PoolGuard _pg_tail(cpu_pool, hybrid_offload && B <= 8);
-            bool is_last = (p + B == N);
+        s.started = true;
+    }
+
+    // Advance the live session by one prefill chunk or one decode step (draft + verify + commit). Tokens the
+    // step produced are appended to `emit`. Returns true once the session has finished.
+    bool gen_step(GenSession& s, std::vector<int64_t>& emit) {
+        if (s.phase == GenSession::PREFILL) return step_prefill(s, emit);
+        return s.spec ? step_spec(s, emit) : step_nospec(s, emit);
+    }
+
+    bool step_prefill(GenSession& s, std::vector<int64_t>& emit) {
+        const std::vector<int64_t>& ids = s.prompt_ids;
+        const int N = (int)ids.size();
+        const int df_win_start = std::max(0, N - DF_SLIDING_WIN);
+        const int p = s.pf_p;
+        const int B = std::min(pf_chunk, N - p);
+        const bool is_last = (p + B == N);
+        if (B > 0) {
+            pool_hold(B <= 8);
             bool sparse  = (p + B > 2051);
             CUDA_CHECK(cudaMemcpyAsync(d_tok_ids, ids.data() + p, B * sizeof(int64_t), cudaMemcpyHostToDevice, stream));
             forward_target_body(B, false, sparse, nullptr, p, is_last);
@@ -2815,13 +3111,17 @@ struct Qwen4IQEngine {
                 }
             }
             cur_pos = p + B;
+            s.pf_p = p + B;
+            pool_hold(false);
         }
+        if (!is_last) return false;
+
         int64_t next_tok = 0;
-        if (enable_sampling && sample_cfg.temp > 0.0f && rng != nullptr) {
+        if (s.use_sampling) {
             CUDA_CHECK(cudaMemcpyAsync(h_topk_v_pin, d_topk_v, q4_sample::SAMPLE_TOPK * sizeof(float), cudaMemcpyDeviceToHost, stream));
             CUDA_CHECK(cudaMemcpyAsync(h_topk_i_pin, d_topk_i, q4_sample::SAMPLE_TOPK * sizeof(int),   cudaMemcpyDeviceToHost, stream));
             CUDA_CHECK(cudaStreamSynchronize(stream));
-            next_tok = q4_sample::sample_from_dist(q4_sample::build_sample_dist(h_topk_v_pin, h_topk_i_pin, sample_cfg), *rng);
+            next_tok = q4_sample::sample_from_dist(q4_sample::build_sample_dist(h_topk_v_pin, h_topk_i_pin, s.cfg), s.rng);
         } else {
             CUDA_CHECK(cudaMemcpyAsync(&next_tok, d_out_ids, sizeof(int64_t), cudaMemcpyDeviceToHost, stream));
             CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -2830,55 +3130,65 @@ struct Qwen4IQEngine {
             // Promote this prompt's hottest cold experts into VRAM BEFORE Token 1 decode!
             maybe_adapt_vram_cache(192, 0.60f, true, false);
         }
-        return next_tok;
+        s.pf_sec = now_sec() - s.t_begin;
+
+        s.anchor = next_tok;
+        s.out.reserve(s.max_new);
+        s.out.push_back(next_tok);
+        emit.push_back(next_tok);
+        if (s.spec) {
+            s.hist = s.prompt_ids;
+            s.hist.push_back(next_tok);
+        }
+        if (s.is_stop(next_tok) || s.max_new <= 1) {
+            s.phase = GenSession::FINISHED;
+            return true;
+        }
+        if (s.spec && s.use_prompt_lookup) {
+            for (int i = 3; i < (int)s.hist.size() - 1; ++i) s.insert4(i);
+        }
+        s.t_dec0 = now_sec();
+        if (s.spec && has_dflash && use_tree && df_conf_thresh <= 0.0f && d_tree_temp != nullptr) {
+            float eff_tt = s.use_sampling ? tree_temp_sample : tree_temp;
+            CUDA_CHECK(cudaMemcpyAsync(d_tree_temp, &eff_tt, sizeof(float), cudaMemcpyHostToDevice, stream));
+        }
+        s.phase = GenSession::DECODE;
+        return false;
     }
 
-    std::vector<int64_t> generate_nospec(
-        const std::vector<int64_t>& prompt_ids, int max_new,
-        const std::vector<int64_t>& stop_ids, double& pf_sec, double& dec_sec,
-        bool stream_tokens = false
-    ) {
-        const bool use_sampling = (enable_sampling && sample_cfg.temp > 0.0f);
-        std::mt19937_64 rng(sample_cfg.seed);
-        double t0 = now_sec();
-        int64_t tok = prefill(prompt_ids, &rng);
-        pf_sec = now_sec() - t0;
-
-        std::vector<int64_t> out;
-        out.reserve(max_new);
-        auto is_stop = [&](int64_t t) { return std::find(stop_ids.begin(), stop_ids.end(), t) != stop_ids.end(); };
-        out.push_back(tok);
-        if (stream_tokens) { printf("T %lld\n", (long long)tok); fflush(stdout); }
-        if (is_stop(tok) || max_new <= 1) { dec_sec = 1e-9; return out; }
-
-        double td0 = now_sec();
-        PoolGuard _pg(cpu_pool, hybrid_offload);
-        int ns_steps = 0;
-        while ((int)out.size() < max_new && cur_pos + 1 < max_seq) {
+    // One exact T=1 decode step.
+    bool step_nospec(GenSession& s, std::vector<int64_t>& emit) {
+        auto more = [&]() { return (int)s.out.size() < s.max_new && cur_pos + 1 < max_seq; };
+        if (more()) {
+            pool_hold(true);
+            int64_t tok = s.anchor;
             CUDA_CHECK(cudaMemcpyAsync(d_tok_ids, &tok, sizeof(int64_t), cudaMemcpyHostToDevice, stream));
             CUDA_CHECK(cudaMemcpyAsync(d_pos, &cur_pos, sizeof(int), cudaMemcpyHostToDevice, stream));
             cudaGraphExec_t g = (cur_pos + 1 > 2051) ? graph_t1_sparse : graph_t1_dense;
             CUDA_CHECK(cudaGraphLaunch(g, stream));
-            if (use_sampling) {
+            if (s.use_sampling) {
                 CUDA_CHECK(cudaMemcpyAsync(h_topk_v_pin, d_topk_v, q4_sample::SAMPLE_TOPK * sizeof(float), cudaMemcpyDeviceToHost, stream));
                 CUDA_CHECK(cudaMemcpyAsync(h_topk_i_pin, d_topk_i, q4_sample::SAMPLE_TOPK * sizeof(int),   cudaMemcpyDeviceToHost, stream));
                 CUDA_CHECK(cudaStreamSynchronize(stream));
-                tok = q4_sample::sample_from_dist(q4_sample::build_sample_dist(h_topk_v_pin, h_topk_i_pin, sample_cfg), rng);
+                tok = q4_sample::sample_from_dist(q4_sample::build_sample_dist(h_topk_v_pin, h_topk_i_pin, s.cfg), s.rng);
             } else {
                 CUDA_CHECK(cudaMemcpyAsync(&tok, d_out_ids, sizeof(int64_t), cudaMemcpyDeviceToHost, stream));
                 CUDA_CHECK(cudaStreamSynchronize(stream));
             }
-            ns_steps++;
-            if (hybrid_offload && (ns_steps % 8 == 0)) {
+            s.steps++;
+            if (hybrid_offload && (s.steps % 8 == 0)) {
                 maybe_adapt_vram_cache(48, 0.92f, false, false);
             }
             cur_pos += 1;
-            out.push_back(tok);
-            if (stream_tokens) { printf("T %lld\n", (long long)tok); fflush(stdout); }
-            if (is_stop(tok)) break;
+            s.out.push_back(tok);
+            emit.push_back(tok);
+            s.anchor = tok;
+            if (!s.is_stop(tok) && more()) return false;
         }
-        dec_sec = now_sec() - td0;
-        return out;
+        pool_hold(false);
+        s.dec_sec = now_sec() - s.t_dec0;
+        s.phase = GenSession::FINISHED;
+        return true;
     }
 
     // Commit exactly n_acc (1..128) verified tokens (linear OR Wave 24D DFS tree commit_path!)
@@ -2928,62 +3238,32 @@ struct Qwen4IQEngine {
         }
     }
 
-    std::vector<int64_t> generate_spec(
-        const std::vector<int64_t>& prompt_ids, int max_new,
-        const std::vector<int64_t>& stop_ids, bool use_prompt_lookup,
-        double& pf_sec, double& dec_sec, double& avg_accept,
-        bool stream_tokens = false
-    ) {
-        const bool use_sampling = (enable_sampling && sample_cfg.temp > 0.0f);
-        std::mt19937_64 rng(sample_cfg.seed);
-        double t0 = now_sec();
-        int64_t anchor = prefill(prompt_ids, &rng);
-        pf_sec = now_sec() - t0;
-
-        std::vector<int64_t> hist = prompt_ids;
-        std::vector<int64_t> out;
-        out.reserve(max_new);
-        auto is_stop = [&](int64_t t) { return std::find(stop_ids.begin(), stop_ids.end(), t) != stop_ids.end(); };
-        out.push_back(anchor);
-        hist.push_back(anchor);
-        if (stream_tokens) { printf("T %lld\n", (long long)anchor); fflush(stdout); }
-        if (is_stop(anchor) || max_new <= 1) { dec_sec = 1e-9; avg_accept = 1.0; return out; }
-
-        // Wave 4.5: 4-gram Multi-Slot Context Match + AIMD Adaptive Window (8 -> 16 -> 32 -> 64)!
-        // Zero regression on Prose/Code/JSON (starts at T=8, no 3-gram false triggers); 1,100-1,600+ tok/s on Code Edits!
-        struct PosRing { int p[4] = {-1, -1, -1, -1}; int n = 0; };
-        std::unordered_map<uint64_t, PosRing> ngram4_pos;
-        auto hash4 = [](int64_t a, int64_t b, int64_t c, int64_t d) -> uint64_t {
-            uint64_t h = (uint64_t)a * 0x9E3779B97F4A7C15ULL;
-            h ^= (uint64_t)b * 0xBF58476D1CE4E5B9ULL;
-            h ^= (uint64_t)c * 0x94D049BB133111EBULL;
-            h ^= (uint64_t)d * 0x517CC1B727220A95ULL;
-            return h;
-        };
-        auto insert4 = [&](int idx) {
-            if (idx < 3) return;
-            auto& ring = ngram4_pos[hash4(hist[idx-3], hist[idx-2], hist[idx-1], hist[idx])];
-            ring.p[ring.n & 3] = idx;
-            ring.n++;
-        };
-        if (use_prompt_lookup) {
-            for (int i = 3; i < (int)hist.size() - 1; ++i) insert4(i);
-        }
-
-        double td0 = now_sec();
-        PoolGuard _pg(cpu_pool, hybrid_offload);
-        int steps = 0, total_acc = 0;
-        int pl_win = 8; // AIMD adaptive lookup window (8 -> 16 -> 32 -> 64 -> 128 on full accept!)
+    // One speculative decode step: draft (prompt lookup or DFlash2) -> exact verify -> commit.
+    bool step_spec(GenSession& s, std::vector<int64_t>& emit) {
+        const bool use_sampling = s.use_sampling;
+        const bool use_prompt_lookup = s.use_prompt_lookup;
+        const int max_new = s.max_new;
+        const q4_sample::SampleConfig& sample_cfg = s.cfg; // each slot samples with its own request's config
+        std::mt19937_64& rng = s.rng;
+        int64_t& anchor = s.anchor;
+        std::vector<int64_t>& hist = s.hist;
+        std::vector<int64_t>& out = s.out;
+        auto& ngram4_pos = s.ngram4_pos;
+        int& pl_win = s.pl_win;
+        int& steps = s.steps;
+        int& total_acc = s.total_acc;
+        auto hash4 = &GenSession::hash4;
+        auto insert4 = [&](int idx) { s.insert4(idx); };
+        auto is_stop = [&](int64_t t) { return s.is_stop(t); };
+        auto more = [&]() { return (int)out.size() < max_new && cur_pos + 8 < max_seq; };
         int64_t draft_blk[128], verify_ids[128], emitted[128];
         const bool tree_active = (has_dflash && use_tree && df_conf_thresh <= 0.0f);
         const float eff_sp = (tree_stop_p >= 0.0f) ? tree_stop_p : (hybrid_offload ? 0.22f : 0.0f);
         const bool tree_adapt = (tree_active && eff_sp > 0.0f);
-        if (tree_active && d_tree_temp != nullptr) {
-            float eff_tt = use_sampling ? tree_temp_sample : tree_temp;
-            CUDA_CHECK(cudaMemcpyAsync(d_tree_temp, &eff_tt, sizeof(float), cudaMemcpyHostToDevice, stream));
-        }
 
-        while ((int)out.size() < max_new && cur_pos + 8 < max_seq) {
+        // At most one iteration per call: every path through the body returns or breaks.
+        while (more()) {
+            pool_hold(true);
             int T = 8;
             bool got_lookup = false;
             SuffixHintIQ suf_hint{};
@@ -3210,24 +3490,64 @@ struct Qwen4IQEngine {
                 if (use_prompt_lookup && hist.size() >= 5) insert4((int)hist.size() - 2);
                 if (is_stop(tok)) { stopped = true; break; }
             }
-            if (stream_tokens && out.size() > prev_sz) {
-                printf("T ");
-                for (size_t k = prev_sz; k < out.size(); ++k)
-                    printf("%s%lld", (k > prev_sz) ? "," : "", (long long)out[k]);
-                printf("\n");
-                fflush(stdout);
-            }
+            emit.insert(emit.end(), out.begin() + prev_sz, out.end());
             if (stopped) break;
             anchor = emitted[n_acc - 1];
+            if (more()) return false;
         }
         if (adapt_dma_pending) {
             CUDA_CHECK(cudaStreamSynchronize(stream_copy));
             adapt_dma_pending = false;
         }
         CUDA_CHECK(cudaStreamSynchronize(stream));
-        dec_sec = now_sec() - td0;
-        avg_accept = (steps > 0) ? ((double)total_acc / steps) : 1.0;
-        return out;
+        pool_hold(false);
+        s.dec_sec = now_sec() - s.t_dec0;
+        s.avg_accept = (steps > 0) ? ((double)total_acc / steps) : 1.0;
+        s.phase = GenSession::FINISHED;
+        return true;
+    }
+
+    // Run one session to completion in the live buffers (CLI modes and warm-up).
+    void run_session(GenSession& s) {
+        slot_activate(&s);
+        gen_begin(s);
+        std::vector<int64_t> emit;
+        while (!gen_step(s, emit)) emit.clear();
+        slot_release(&s);
+    }
+
+    std::vector<int64_t> generate_nospec(
+        const std::vector<int64_t>& prompt_ids, int max_new,
+        const std::vector<int64_t>& stop_ids, double& pf_sec, double& dec_sec
+    ) {
+        GenSession s;
+        s.cfg = sample_cfg;
+        s.prompt_ids = prompt_ids;
+        s.stop_ids = stop_ids;
+        s.max_new = max_new;
+        run_session(s);
+        pf_sec = s.pf_sec;
+        dec_sec = s.dec_sec;
+        return std::move(s.out);
+    }
+
+    std::vector<int64_t> generate_spec(
+        const std::vector<int64_t>& prompt_ids, int max_new,
+        const std::vector<int64_t>& stop_ids, bool use_prompt_lookup,
+        double& pf_sec, double& dec_sec, double& avg_accept
+    ) {
+        GenSession s;
+        s.spec = true;
+        s.use_prompt_lookup = use_prompt_lookup;
+        s.cfg = sample_cfg;
+        s.prompt_ids = prompt_ids;
+        s.stop_ids = stop_ids;
+        s.max_new = max_new;
+        run_session(s);
+        pf_sec = s.pf_sec;
+        dec_sec = s.dec_sec;
+        avg_accept = s.avg_accept;
+        return std::move(s.out);
     }
 };
 
@@ -3397,6 +3717,9 @@ int main(int argc, char** argv) {
     bool no_wy = false;
     bool embed_uva = false;
     bool serve_stdin = false;
+    bool allow_expert_offload = false;
+    int slots = 1, slot_ctx = 0, quantum_steps = 0;
+    double quantum_ms = 30.0;
     bool allow_sampling = false;
     q4_sample::SampleConfig sample_cfg;
 
@@ -3439,6 +3762,11 @@ int main(int argc, char** argv) {
         else if (a == "--max-new")         max_new      = std::stoi(next());
         else if (a == "--vram-reserve-mb") vram_res     = std::stoi(next());
         else if (a == "--force-vram-mb")   force_vram   = std::stoi(next());
+        else if (a == "--slots")           slots        = std::stoi(next());
+        else if (a == "--slot-ctx")        slot_ctx     = std::stoi(next());
+        else if (a == "--slot-quantum-ms") quantum_ms   = std::stod(next());
+        else if (a == "--slot-quantum-steps") quantum_steps = std::stoi(next());
+        else if (a == "--allow-expert-offload") allow_expert_offload = true;
         else if (a == "--kv") {
             std::string km = next();
             if      (km == "bf16") kv_mode = 0;
@@ -3463,6 +3791,10 @@ int main(int argc, char** argv) {
     eng.force_embed_uva = embed_uva;
     eng.enable_sampling = allow_sampling;
     eng.sample_cfg = sample_cfg;
+    if (slots < 1) { fprintf(stderr, "ERROR: --slots must be >= 1\n"); return 1; }
+    if (slot_ctx > 0) max_seq = slot_ctx; // every slot is one full sequence of up to slot_ctx tokens
+    eng.n_slots = slots;
+    eng.allow_expert_offload = allow_expert_offload;
     eng.init(model_path, ple_path, dflash_path, cvec_path, exp_prof, max_seq, kv_mode, vram_res, force_vram, cvec_scale);
     if (!dump_prof.empty()) eng.enable_expert_profiler();
     if (profile_step) eng.profile_step_latency();
@@ -3486,79 +3818,149 @@ int main(int argc, char** argv) {
     }
 
     if (serve_stdin) {
-        const auto default_sample = eng.sample_cfg;
+        // Protocol (one line each; <id> is any token without spaces, chosen by the client):
+        //   in : GEN <id> <mode> <max_new> <stops|-> <ids>
+        //        GEN_S <id> <mode> <max_new> <temp> <top_p> <top_k> <seed> <stops|-> <ids>
+        //        CANCEL <id> | STAT | QUIT
+        //   out: T <id> <ids>                                              tokens of one decode step
+        //        DONE <id> <n_out> <pf_tps> <dec_tps> <avg_accept> <ok|cancelled>
+        //        ERR <id> <bad_request|empty_prompt|prompt_too_long n max|duplicate_id|busy>
+        // Up to --slots requests run at once, time-sliced one prefill chunk / decode step at a time.
+        // The engine does not queue: a request beyond --slots gets ERR busy (the client queues).
         std::vector<int64_t> w_ids = {9707, 1879};
         double wp = 0.0, wd = 0.0, wa = 1.0;
-        eng.generate_nospec(w_ids, 4, stop_ids, wp, wd, false);
-        if (eng.has_dflash) eng.generate_spec(w_ids, 8, stop_ids, true, wp, wd, wa, false);
-        printf("READY\n");
+        eng.generate_nospec(w_ids, 4, stop_ids, wp, wd);
+        if (eng.has_dflash) eng.generate_spec(w_ids, 8, stop_ids, true, wp, wd, wa);
+        printf("READY slots=%d slot_ctx=%d\n", eng.n_slots, eng.max_seq);
         fflush(stdout);
-        std::string line;
-        while (std::getline(std::cin, line)) {
-            if (!line.empty() && line.back() == '\r') line.pop_back();
-            if (line.empty()) continue;
-            if (line == "QUIT") break;
+
+        std::mutex mu;
+        std::condition_variable cv;
+        std::deque<std::string> lines;
+        bool eof = false;
+        std::thread reader([&] {
+            std::string line;
+            bool stop = false;
+            while (!stop && std::getline(std::cin, line)) {
+                if (!line.empty() && line.back() == '\r') line.pop_back();
+                if (line.empty()) continue;
+                stop = (line == "QUIT");
+                { std::lock_guard<std::mutex> lk(mu); lines.push_back(std::move(line)); }
+                cv.notify_one();
+            }
+            { std::lock_guard<std::mutex> lk(mu); eof = true; }
+            cv.notify_one();
+        });
+
+        std::deque<std::unique_ptr<GenSession>> active; // round-robin order; front runs next
+        auto report_done = [&](const GenSession& s, bool cancelled) {
+            double pf_tps = 0.0, dec_tps = 0.0;
+            if (s.phase != GenSession::PREFILL) pf_tps = (double)s.prompt_ids.size() / s.pf_sec;
+            const double dec_s = (s.phase == GenSession::DECODE) ? (now_sec() - s.t_dec0) : s.dec_sec;
+            if (s.out.size() > 1 && dec_s > 0.0) dec_tps = (double)(s.out.size() - 1) / dec_s;
+            const double acc = (s.steps > 0 && s.spec) ? ((double)s.total_acc / s.steps) : 1.0;
+            printf("DONE %s %zu %.1f %.1f %.3f %s\n", s.id.c_str(), s.out.size(), pf_tps, dec_tps, acc, cancelled ? "cancelled" : "ok");
+        };
+        bool quit = false;
+        const GenSession* turn = nullptr; // session holding the current quantum
+        double turn_t0 = 0.0, turn_ms = 0.0;
+        int turn_steps = 0;
+        auto handle = [&](const std::string& line) {
             std::istringstream iss(line);
-            std::string cmd, req_mode, req_stops_str, req_ids_str;
-            int req_max_new = 512;
-            eng.sample_cfg = default_sample;
-            if (!(iss >> cmd)) {
-                printf("ERR bad_request\n");
-                fflush(stdout);
-                continue;
+            std::string cmd, id;
+            iss >> cmd;
+            if (cmd == "QUIT") { quit = true; return; }
+            if (cmd == "STAT") {
+                printf("STAT slots=%d busy=%zu slot_ctx=%d switches=%llu switch_ms_avg=%.3f switch_ms_last=%.3f\n",
+                       eng.n_slots, active.size(), eng.max_seq, (unsigned long long)eng.slot_switches,
+                       eng.slot_switches ? eng.slot_switch_ms_sum / (double)eng.slot_switches : 0.0, eng.slot_switch_ms_last);
+                return;
             }
+            if (!(iss >> id)) { printf("ERR - bad_request\n"); return; }
+            auto it = std::find_if(active.begin(), active.end(), [&](const std::unique_ptr<GenSession>& s) { return s->id == id; });
+            if (cmd == "CANCEL") {
+                if (it == active.end()) return; // already finished: its DONE is on the wire
+                report_done(**it, true);
+                if (turn == it->get()) turn = nullptr; // a later session may reuse this address
+                eng.slot_release(it->get());
+                active.erase(it);
+                return;
+            }
+            auto s = std::make_unique<GenSession>();
+            s->id = id;
+            s->cfg = eng.sample_cfg;
+            std::string req_mode, req_stops_str, req_ids_str;
+            bool ok = false;
             if (cmd == "GEN_S") {
-                float r_temp = 0.0f, r_top_p = 1.0f;
-                int r_top_k = 0;
-                uint64_t r_seed = 42ULL;
-                if (!(iss >> req_mode >> req_max_new >> r_temp >> r_top_p >> r_top_k >> r_seed >> req_stops_str >> req_ids_str)) {
-                    printf("ERR bad_request\n");
-                    fflush(stdout);
-                    continue;
-                }
-                eng.sample_cfg.temp  = r_temp;
-                eng.sample_cfg.top_p = r_top_p;
-                eng.sample_cfg.top_k = r_top_k;
-                eng.sample_cfg.seed  = r_seed;
+                ok = (bool)(iss >> req_mode >> s->max_new >> s->cfg.temp >> s->cfg.top_p >> s->cfg.top_k >> s->cfg.seed >> req_stops_str >> req_ids_str);
             } else if (cmd == "GEN") {
-                if (!(iss >> req_mode >> req_max_new >> req_stops_str >> req_ids_str)) {
-                    printf("ERR bad_request\n");
-                    fflush(stdout);
-                    continue;
-                }
-            } else {
-                printf("ERR bad_request\n");
+                ok = (bool)(iss >> req_mode >> s->max_new >> req_stops_str >> req_ids_str);
+            }
+            if (!ok) { printf("ERR %s bad_request\n", id.c_str()); return; }
+            if (it != active.end()) { printf("ERR %s duplicate_id\n", id.c_str()); return; }
+            s->prompt_ids = parse_i64_csv(req_ids_str);
+            if (s->prompt_ids.empty()) { printf("ERR %s empty_prompt\n", id.c_str()); return; }
+            const int avail = eng.max_seq - (int)s->prompt_ids.size() - 16;
+            if (avail < 1) { printf("ERR %s prompt_too_long %zu %d\n", id.c_str(), s->prompt_ids.size(), eng.max_seq); return; }
+            if ((int)active.size() >= eng.n_slots) { printf("ERR %s busy\n", id.c_str()); return; }
+            s->max_new = std::min(std::max(s->max_new, 1), avail);
+            s->stop_ids = (req_stops_str == "-") ? stop_ids : parse_i64_csv(req_stops_str);
+            s->spec = (req_mode != "nospec" && eng.has_dflash);
+            s->use_prompt_lookup = (req_mode == "hybrid");
+            active.push_back(std::move(s));
+        };
+
+        std::vector<std::string> batch;
+        std::vector<int64_t> emit;
+        while (true) {
+            // Commands are taken between steps, so CANCEL and new requests wait for one step at most.
+            bool at_eof = false;
+            {
+                std::unique_lock<std::mutex> lk(mu);
+                if (active.empty()) cv.wait(lk, [&] { return !lines.empty() || eof; });
+                batch.assign(std::make_move_iterator(lines.begin()), std::make_move_iterator(lines.end()));
+                lines.clear();
+                at_eof = eof;
+            }
+            if (!batch.empty()) {
+                for (const auto& l : batch) { handle(l); if (quit) break; }
                 fflush(stdout);
-                continue;
             }
-            auto req_prompt = parse_i64_csv(req_ids_str);
-            if (req_prompt.empty()) {
-                printf("ERR empty_prompt\n");
-                fflush(stdout);
-                continue;
+            if (quit || at_eof) break;
+            if (active.empty()) continue;
+
+            GenSession& s = *active.front();
+            eng.slot_activate(&s);
+            if (!s.started) eng.gen_begin(s);
+            if (turn != &s) {
+                turn = &s;
+                turn_t0 = now_sec();
+                turn_steps = 0;
+                // A switch moves both sequences' state through VRAM; longer turns keep that under ~8% of GPU time.
+                turn_ms = std::max(quantum_ms, eng.slot_switch_ms_ema * 12.5);
             }
-            int avail = eng.max_seq - (int)req_prompt.size() - 16;
-            if (avail < 1) {
-                printf("ERR prompt_too_long %zu %d\n", req_prompt.size(), eng.max_seq);
-                fflush(stdout);
-                continue;
+            emit.clear();
+            const bool done = eng.gen_step(s, emit);
+            turn_steps++;
+            if (!emit.empty()) {
+                printf("T %s ", s.id.c_str());
+                for (size_t k = 0; k < emit.size(); ++k) printf("%s%lld", k ? "," : "", (long long)emit[k]);
+                printf("\n");
             }
-            if (req_max_new < 1) req_max_new = 1;
-            if (req_max_new > avail) req_max_new = avail;
-            auto req_stops = (req_stops_str == "-") ? stop_ids : parse_i64_csv(req_stops_str);
-            double pf_s = 1e-9, dec_s = 1e-9, avg_acc = 1.0;
-            std::vector<int64_t> out;
-            if (req_mode == "nospec" || !eng.has_dflash) {
-                out = eng.generate_nospec(req_prompt, req_max_new, req_stops, pf_s, dec_s, true);
-            } else {
-                bool use_pl = (req_mode == "hybrid");
-                out = eng.generate_spec(req_prompt, req_max_new, req_stops, use_pl, pf_s, dec_s, avg_acc, true);
+            if (done) {
+                report_done(s, false);
+                eng.slot_release(&s);
+                active.pop_front();
+                turn = nullptr;
+            } else if (active.size() > 1 &&
+                       ((quantum_steps > 0 && turn_steps >= quantum_steps) || (now_sec() - turn_t0) * 1e3 >= turn_ms)) {
+                active.push_back(std::move(active.front()));
+                active.pop_front();
+                turn = nullptr;
             }
-            double pf_tps = (pf_s > 0.0) ? ((double)req_prompt.size() / pf_s) : 0.0;
-            double dec_tps = (out.size() > 1 && dec_s > 0.0) ? ((double)(out.size() - 1) / dec_s) : 0.0;
-            printf("DONE %zu %.1f %.1f %.3f\n", out.size(), pf_tps, dec_tps, avg_acc);
             fflush(stdout);
         }
+        reader.join();
         return 0;
     }
 
