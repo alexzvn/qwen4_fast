@@ -10,7 +10,6 @@ import sys
 import tempfile
 import threading
 import time
-from http.server import ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -127,8 +126,7 @@ class Server:
             backend_desc="mock",
             max_seq=self.worker.slot_ctx,
         )
-        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), serve.make_handler(self.ctx))
-        self.httpd.daemon_threads = True
+        self.httpd = serve.ServeHTTPServer(("127.0.0.1", 0), serve.make_handler(self.ctx))
         self.port = self.httpd.server_address[1]
         threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
 

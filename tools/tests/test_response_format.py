@@ -76,16 +76,30 @@ class Extractor(unittest.TestCase):
         self.assertEqual(extract('Theo mẫu {id, name}: {"id": "l1"}', "object"), '{"id": "l1"}')
         self.assertEqual(extract('[note] {"id": "l1"}', "object"), '{"id": "l1"}')
 
-    def test_unclosed_or_mismatched_brackets_before_the_answer_do_not_hide_it(self) -> None:
+    def test_prose_brackets_that_never_close_or_close_late_do_not_hide_the_answer(self) -> None:
         self.assertEqual(extract('Use {x like this. Answer: {"a": 1}', "object"), '{"a": 1}')
         self.assertEqual(extract('Note [1 see below\n{"a": 1}', "object"), '{"a": 1}')
-        self.assertEqual(extract('{"a": [1}  {"b": 2}', "object"), '{"b": 2}')
+        self.assertEqual(extract('Format {x: see below\n{"a": 1}\nend}', "object"), '{"a": 1}')
+        self.assertEqual(extract("{y " * 65 + '{"a": 1}', "object"), '{"a": 1}')
 
     def test_broken_answer_does_not_yield_a_nested_fragment(self) -> None:
         # A valid object inside an answer that does not parse is not the answer.
         self.assertIsNone(extract('{"items": [{"a": 1}, {"b": 2},]}', "object"))
         self.assertIsNone(extract('```json\n{"data": {"id": "l2", "name": "Muốn mua"},}\n```', "object"))
         self.assertIsNone(extract('{"reply": "ok", "meta": {"k": 1}, "tags": ["a" "b"]}', "object"))
+        # A stray quote hides where the answer ends: nothing after its opening bracket is trusted.
+        self.assertIsNone(extract('{"reply": "Màn hình 27" rất đẹp", "data": {"id": "l1", "name": "x"}}', "object"))
+        self.assertIsNone(extract('```json\n{"reply": "size 5" ok", "meta": {"k": 1}}\n```', "object"))
+        self.assertIsNone(extract('{"a": [1}  {"b": 2}', "object"))
+        # Pretty-printed: the bracket and its first value are on different lines.
+        self.assertIsNone(extract('[\n  [1, 2],\n  [3, 4],\n]', "array"))
+        self.assertIsNone(extract('[\n  {"a": 1},\n  {"b": 2', "object"))
+
+    def test_broken_value_that_closes_is_skipped_for_the_next_one(self) -> None:
+        self.assertEqual(extract('{"a": 1,} then {"b": 2}', "object"), '{"b": 2}')
+
+    def test_brackets_nested_past_the_parser_limit_give_none(self) -> None:
+        self.assertIsNone(extract("[" * 200000, "object"))
 
     def test_no_json_or_cut_off_json_gives_none(self) -> None:
         self.assertIsNone(extract("Tôi không chắc.", "object"))

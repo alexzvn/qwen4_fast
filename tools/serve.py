@@ -570,28 +570,10 @@ def add_json_instruction(messages: List[Dict[str, Any]], resp_fmt: Dict[str, Any
     return out
 
 
-def _json_cut_short(text: str, pos: int) -> bool:
-    """True when a JSON parse that failed at `pos` simply ran out of text (a truncated answer), not a syntax error."""
-    rest = text[pos:].strip()
-    if not rest or any(lit.startswith(rest) for lit in ("true", "false", "null")):
-        return True
-    if rest[0] != '"':
-        return False
-    i = 1
-    while i < len(rest):  # a string that never closes
-        if rest[i] == "\\":
-            i += 1
-        elif rest[i] == '"':
-            return False
-        i += 1
-    return True
-
-
+# A bracket that starts JSON rather than prose: `{` then a key or `}`; `[` then a value that a `,` or `]` follows.
+_JSON_OPENER_RE = re.compile(r'\{\s*["}]|\[\s*(?:[\[{"\]]|(?:-?\d[\d.eE+-]*|true|false|null)\s*[,\]])')
 # A JSON string (closed, or running to the end of the text) or one bracket.
 _JSON_SPAN_TOKEN_RE = re.compile(r'"(?:[^"\\]|\\.)*(?:"|\\?\Z)|[\[\]{}]', re.S)
-# Unclosed brackets stepped over before giving up on a reply. Each costs a scan to the end of the text;
-# closed spans are skipped whole and need no limit.
-_JSON_MAX_UNCLOSED = 64
 
 
 def _balanced_end(text: str, start: int) -> int:
@@ -609,35 +591,33 @@ def _balanced_end(text: str, start: int) -> int:
 
 
 def _first_json_value(text: str, want: Optional[str]) -> Optional[str]:
-    """Source text of the first top-level JSON object/array in `text` that parses (`want` restricts the kind)."""
-    decoder = json.JSONDecoder()
+    """
+    Source text of the first top-level JSON object/array in `text` that parses (`want` restricts the kind).
+    Never a value nested in a broken one: a bracket that starts like JSON is taken up to its closing bracket,
+    and one without a closing bracket (cut off, or a stray `"` hid the end) ends the search.
+    Each stretch of text is scanned and parsed once, so the time is linear in the text.
+    """
     pos = 0
-    unclosed = 0
-    while unclosed <= _JSON_MAX_UNCLOSED:
+    while True:
         m = _JSON_START_RE.search(text, pos)
         if m is None:
             return None
         start = m.start()
-        try:
-            _val, end = decoder.raw_decode(text, start)
-        except RecursionError:
-            return None  # nested deeper than the parser goes: not an answer anyone can use
-        except json.JSONDecodeError as e:
-            if _json_cut_short(text, e.pos):
-                return None  # a truncated answer: whatever follows is nested in it, not top-level
-            end = _balanced_end(text, start)
-            if end > 0:
-                # Closed but not JSON: a broken answer or a prose `{...}`. What it holds is nested in it, never
-                # the answer itself, so skip all of it.
-                pos = end
-            else:
-                pos = start + 1  # a stray `{x` in prose: the answer may start at a later bracket
-                unclosed += 1
+        if _JSON_OPENER_RE.match(text, start) is None:
+            pos = start + 1  # a prose bracket (`{x`, `[note]`, `:[`): the answer may start inside or after it
             continue
-        if want is None or (text[start] == "{") == (want == "object"):
-            return text[start:end]
-        pos = end  # a whole value of the other kind: what it holds is nested, not top-level
-    return None
+        end = _balanced_end(text, start)
+        if end < 0:
+            return None  # all that follows is nested in this unfinished value
+        span = text[start:end]
+        try:
+            json.loads(span)
+        except (ValueError, RecursionError):
+            pass  # broken, or nested deeper than the parser goes
+        else:
+            if want is None or (span[0] == "{") == (want == "object"):
+                return span
+        pos = end  # broken or of the other kind: what it holds is nested in it, not top-level
 
 
 def extract_json_text(text: str, want: Optional[str] = None) -> Optional[str]:
@@ -651,7 +631,7 @@ def extract_json_text(text: str, want: Optional[str] = None) -> Optional[str]:
         return None
     try:
         val = json.loads(s)
-    except ValueError:
+    except (ValueError, RecursionError):
         pass
     else:
         if want is None or isinstance(val, dict if want == "object" else list):
@@ -2914,6 +2894,14 @@ def make_handler(ctx: ServerContext):
 
     return OpenAIHandler
 
+class ServeHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+    # Listen backlog. Python < 3.13 defaults to 5, and a burst of clients beyond it is refused before
+    # the slot queue (--max-queue) ever sees them.
+    request_queue_size = 128
+
+
 
 def main() -> None:
     repo_root = Path(__file__).resolve().parent.parent
@@ -3012,15 +3000,12 @@ def main() -> None:
         sys.exit(f"ERROR: --slots {args.slots} needs the CUDA IQ engine (tracks ud_iq4_xs / iq3_xxs); the {eff_track} engine serves one request at a time.")
 
     # Reserve the TCP port BEFORE loading 15-45 GiB weights into VRAM!
-    class _ReuseHTTPServer(ThreadingHTTPServer):
-        allow_reuse_address = True
-
     bind_port = args.port
     httpd = None
     max_tries = 16 if args.auto_port else 1
     for attempt in range(max_tries):
         try:
-            httpd = _ReuseHTTPServer((args.host, bind_port), BaseHTTPRequestHandler)
+            httpd = ServeHTTPServer((args.host, bind_port), BaseHTTPRequestHandler)
             break
         except OSError as e:
             if attempt + 1 < max_tries:
@@ -3028,7 +3013,6 @@ def main() -> None:
                 continue
             sys.exit(f"ERROR: Port {bind_port} on {args.host} is already in use ({e}). Pass --port <num> or --auto-port.")
     assert httpd is not None
-    httpd.daemon_threads = True
 
     print(f"[serve] Reserved http://{args.host}:{bind_port} — loading tokenizer from {tok_dir}...", flush=True)
     tokenizer = load_qwen4_tokenizer(tok_dir)
