@@ -232,6 +232,23 @@ class EngineFailures(WorkerCase):
         self.assert_idle()
         self.assertEqual(run(self.worker.acquire(), emit("back"))["tokens"], text_ids("back") + [STOP])
 
+    def test_engine_that_died_before_a_request_was_sent_is_restarted_for_it(self) -> None:
+        # The engine dies while idle and its reader thread is gone; the request's own liveness check still
+        # sees it alive (the window between that check and registering the request).
+        dead = self.worker.proc
+        lease = self.worker.acquire()
+        dead.kill()
+        dead.wait()
+        self.assertTrue(wait_until(lambda: self.worker._routed is not dead))
+        dead.poll = lambda: None
+        result: List[Dict[str, Any]] = []
+        t = threading.Thread(target=lambda: result.append(run(lease, emit("served"))), daemon=True)
+        t.start()
+        t.join(10)
+        self.assertFalse(t.is_alive(), "the request waits forever for an engine nobody reads")
+        self.assertEqual(result[0]["tokens"], text_ids("served") + [STOP])
+        self.assert_idle()
+
 
 class Sampling(WorkerCase):
     worker_kw = {"slots": 1, "sampling": True}

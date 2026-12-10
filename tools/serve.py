@@ -570,49 +570,42 @@ def add_json_instruction(messages: List[Dict[str, Any]], resp_fmt: Dict[str, Any
     return out
 
 
-def _balanced_end(text: str, start: int) -> int:
-    """Index just past the bracket closing text[start], or -1. Brackets inside JSON strings do not count."""
-    depth = 0
-    in_str = False
-    i = start
-    while i < len(text):
-        ch = text[i]
-        if in_str:
-            if ch == "\\":
-                i += 1
-            elif ch == '"':
-                in_str = False
-        elif ch == '"':
-            in_str = True
-        elif ch in "{[":
-            depth += 1
-        elif ch in "}]":
-            depth -= 1
-            if depth == 0:
-                return i + 1
+def _json_cut_short(text: str, pos: int) -> bool:
+    """True when a JSON parse that failed at `pos` simply ran out of text (a truncated answer), not a syntax error."""
+    rest = text[pos:].strip()
+    if not rest or any(lit.startswith(rest) for lit in ("true", "false", "null")):
+        return True
+    if rest[0] != '"':
+        return False
+    i = 1
+    while i < len(rest):  # a string that never closes
+        if rest[i] == "\\":
+            i += 1
+        elif rest[i] == '"':
+            return False
         i += 1
-    return -1
+    return True
 
 
 def _first_json_value(text: str, want: Optional[str]) -> Optional[str]:
     """Source text of the first top-level JSON object/array in `text` that parses (`want` restricts the kind)."""
+    decoder = json.JSONDecoder()
     pos = 0
     while True:
         m = _JSON_START_RE.search(text, pos)
         if m is None:
             return None
-        end = _balanced_end(text, m.start())
-        if end < 0:
-            return None  # never closed (truncated answer): whatever follows is nested in it, not top-level
-        cand = text[m.start():end]
-        if want is None or (cand[0] == "{") == (want == "object"):
-            try:
-                json.loads(cand)
-            except ValueError:
-                pass
-            else:
-                return cand
-        pos = end
+        start = m.start()
+        try:
+            _val, end = decoder.raw_decode(text, start)
+        except json.JSONDecodeError as e:
+            if _json_cut_short(text, e.pos):
+                return None  # a truncated answer: whatever follows is nested in it, not top-level
+            pos = start + 1  # prose bracket or broken JSON: the answer may start at a later bracket
+            continue
+        if want is None or (text[start] == "{") == (want == "object"):
+            return text[start:end]
+        pos = end  # a whole value of the other kind: what it holds is nested, not top-level
 
 
 def extract_json_text(text: str, want: Optional[str] = None) -> Optional[str]:
@@ -651,6 +644,10 @@ class QueueTimeout(Exception):
 
 class ClientGone(ConnectionResetError):
     """The HTTP client closed its connection before its request finished."""
+
+
+class EngineBusy(Exception):
+    """The engine had no free slot for a request (`ERR <id> busy`): another client of the engine holds one."""
 
 
 class SlotLease:
@@ -709,6 +706,8 @@ class SlotLease:
                     return
                 if kind == "err":
                     self.finished = True
+                    if payload.split(" ", 1)[0] == "busy":
+                        raise EngineBusy("The engine has no free slot")
                     raise ValueError(payload)
                 if kind == "crash":
                     self.finished = True
@@ -782,6 +781,7 @@ class EngineWorker:
         self._waiters: "deque[threading.Event]" = deque()
         self._inflight: Dict[str, SlotLease] = {}
         self._untagged_rid: Optional[str] = None
+        self._routed: Optional[subprocess.Popen[str]] = None  # engine whose reader thread still routes its output
         self._seq = 0
         self.start()
 
@@ -830,18 +830,27 @@ class EngineWorker:
             self.slots = max(1, int(info.get("slots", 1)))
             self.slot_ctx = int(info.get("slot_ctx", 0))
             self.proc = proc
+            with self._mu:
+                self._routed = proc
             threading.Thread(target=self._read_engine, args=(proc,), name="engine-reader", daemon=True).start()
             print(f"[serve] Engine READY (weights resident in VRAM, {self.slots} slot(s)).", flush=True)
 
     def stop(self) -> None:
         with self._start_mu:
             proc, self.proc = self.proc, None
-            if proc is not None and proc.poll() is None:
+            if proc is None:
+                return
+            if proc.poll() is None:
                 try:
                     self._write(proc, "QUIT\n")
                     proc.wait(timeout=5)
                 except Exception:
                     proc.kill()
+            try:
+                assert proc.stdin is not None
+                proc.stdin.close()  # drops text a dead engine never read, so nothing retries the write later
+            except (OSError, ValueError):
+                pass
 
     def _write(self, proc: "subprocess.Popen[str]", line: str) -> None:
         assert proc.stdin is not None
@@ -908,18 +917,26 @@ class EngineWorker:
 
     def _send_gen(self, lease: SlotLease, cmd: str, args: str) -> None:
         with self._start_mu:
-            if self.proc is None or self.proc.poll() is not None:
-                self.start()
-            proc = self.proc
-            assert proc is not None
-            with self._mu:
-                self._seq += 1
-                rid = f"r{self._seq}"
-                lease.rid = rid
-                lease.proc = proc
-                self._inflight[rid] = lease
-                if not self.tagged:
-                    self._untagged_rid = rid
+            for _attempt in range(3):
+                if self.proc is None or self.proc.poll() is not None:
+                    self.start()
+                proc = self.proc
+                assert proc is not None
+                with self._mu:
+                    # Registered only while the reader still routes this engine: once it swept a dead
+                    # engine's requests, nothing would ever answer a request registered afterwards.
+                    if self._routed is proc:
+                        self._seq += 1
+                        rid = f"r{self._seq}"
+                        lease.rid = rid
+                        lease.proc = proc
+                        self._inflight[rid] = lease
+                        if not self.tagged:
+                            self._untagged_rid = rid
+                        break
+                self.start()  # died after the liveness check
+            else:
+                raise RuntimeError("Engine keeps exiting right after it starts")
             line = f"{cmd} {rid} {args}\n" if self.tagged else f"{cmd} {args}\n"
         try:
             self._write(proc, line)
@@ -971,6 +988,8 @@ class EngineWorker:
             self._free_slot()
         rc = proc.wait()
         with self._mu:
+            if self._routed is proc:
+                self._routed = None
             dead = [rid for rid, lease in self._inflight.items() if lease.proc is proc]
             leases = [self._inflight.pop(rid) for rid in dead]
         for lease in leases:
@@ -1616,6 +1635,17 @@ def make_handler(ctx: ServerContext):
             except (OSError, ValueError):
                 return True
 
+        def _send_unavailable(self, api: str, code: int, oa_type: str, an_type: str, err_code: str, msg: str) -> None:
+            """Answer 429 / 503 with Retry-After: no slot for this request right now."""
+            if api == "anthropic":
+                payload: Dict[str, Any] = {"type": "error", "error": {"type": an_type, "message": msg}}
+            else:
+                payload = {"error": {"message": msg, "type": oa_type, "param": None, "code": err_code}}
+            self._send_json(code, payload, headers={"Retry-After": "5"})
+
+        def _send_engine_busy(self, api: str, e: EngineBusy) -> None:
+            self._send_unavailable(api, 503, "server_error", "overloaded_error", "engine_busy", str(e))
+
         def _admit(self, api: str = "openai") -> bool:
             """Take an engine slot for this request (waiting in the queue), or answer 429 / 503 and return False."""
             try:
@@ -1623,16 +1653,10 @@ def make_handler(ctx: ServerContext):
                 return True
             except ClientGone:
                 self.close_connection = True
-                return False
             except QueueFull as e:
-                code, oa_type, an_type, err_code, msg = 429, "rate_limit_error", "rate_limit_error", "queue_full", str(e)
+                self._send_unavailable(api, 429, "rate_limit_error", "rate_limit_error", "queue_full", str(e))
             except QueueTimeout as e:
-                code, oa_type, an_type, err_code, msg = 503, "server_error", "overloaded_error", "queue_timeout", str(e)
-            if api == "anthropic":
-                payload: Dict[str, Any] = {"type": "error", "error": {"type": an_type, "message": msg}}
-            else:
-                payload = {"error": {"message": msg, "type": oa_type, "param": None, "code": err_code}}
-            self._send_json(code, payload, headers={"Retry-After": "5"})
+                self._send_unavailable(api, 503, "server_error", "overloaded_error", "queue_timeout", str(e))
             return False
 
         def do_POST(self) -> None:
@@ -1966,6 +1990,9 @@ def make_handler(ctx: ServerContext):
                                 if tid == ctx.id_tc_start:
                                     in_tool = True; cur_tool.clear(); continue
                                 (think_ids if in_think else content_ids).append(tid)
+                    except EngineBusy as e:
+                        self._send_engine_busy("anthropic", e)
+                        return
                     except ValueError as e:
                         self._send_json(400, {"type": "error", "error": {"type": "invalid_request_error", "message": str(e)}})
                         return
@@ -2269,6 +2296,9 @@ def make_handler(ctx: ServerContext):
                                 if tid == ctx.id_think_end and in_think: in_think = False; continue
                                 if tid == ctx.id_tc_start: in_tool = True; cur_tool.clear(); continue
                                 if not in_think: content_ids.append(tid)
+                    except EngineBusy as e:
+                        self._send_engine_busy("openai", e)
+                        return
                     except ValueError as e:
                         self._send_json(400, {"error": {"message": str(e), "type": "invalid_request_error"}})
                         return
@@ -2757,6 +2787,9 @@ def make_handler(ctx: ServerContext):
                                 think_ids.append(tid)
                             else:
                                 content_ids.append(tid)
+                except EngineBusy as e:
+                    self._send_engine_busy("openai", e)
+                    return
                 except ValueError as e:
                     self._send_json(400, {"error": {"message": str(e), "type": "invalid_request_error"}})
                     return
@@ -2988,6 +3021,9 @@ def main() -> None:
     except Exception:
         httpd.server_close()
         raise
+    if args.slots > 1 and worker.slots != args.slots:
+        print(f"[serve] WARNING: --slots {args.slots} ignored: this engine serves {worker.slots} request(s) at a time "
+              "(parallel slots need the CUDA IQ engine, qwen4_fast_iq).", flush=True)
     if worker.slot_ctx > 0:
         eff_max_seq = worker.slot_ctx  # the engine's own per-request context limit
 

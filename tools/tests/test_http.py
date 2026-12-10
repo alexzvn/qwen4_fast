@@ -198,6 +198,26 @@ class QueueLimits(ServerCase):
         self.assert_idle()
 
 
+class EngineOutOfSlots(ServerCase):
+    """The engine itself refuses a request (`ERR <id> busy`): something else holds one of its slots."""
+    server_kw = {"slots": 1, "step_ms": 5, "engine_args": ("--advertise-slots", "2")}
+
+    def test_engine_busy_is_a_503_to_retry_not_a_client_error(self) -> None:
+        holder = self.srv.open_raw("/v1/chat/completions", chat_body("[[run:4000]]"))
+        self.assertTrue(wait_until(lambda: self.srv.slots()["busy"] == 1))
+        status, headers, body = self.srv.post("/v1/chat/completions", chat_body(emit("refused")))
+        self.assertEqual(status, 503)
+        self.assertEqual(body["error"]["type"], "server_error")
+        self.assertEqual(body["error"]["code"], "engine_busy")
+        self.assertEqual(headers["Retry-After"], "5")
+        status, _h, body = self.srv.post("/v1/messages", {
+            "model": "mock", "max_tokens": 16, "messages": [{"role": "user", "content": "hi"}]})
+        self.assertEqual(status, 503)
+        self.assertEqual(body["error"]["type"], "overloaded_error")
+        holder.close()
+        self.assert_idle()
+
+
 class Disconnects(ServerCase):
     server_kw = {"slots": 1, "step_ms": 5}
 

@@ -14,7 +14,7 @@ step (a prefill chunk or a decode step) of one request runs at a time, round-rob
        T <id> <ids>
        DONE <id> <n_out> <pf_tps> <dec_tps> <avg_accept> <ok|cancelled>
        ERR <id> <bad_request|empty_prompt|prompt_too_long n max|duplicate_id|busy>
-       STAT slots=N busy=B slot_ctx=T switches=S switch_ms_avg=0.000 switch_ms_last=0.000
+       STAT slots=N busy=B slot_ctx=T switches=S switches_mid_prefill=P switch_ms_avg=0.000 switch_ms_last=0.000
 
 With --untagged it speaks the one-request protocol of `qwen4_fast` / `qwen4_fast_metal` instead: no ids,
 no CANCEL, a bare `READY`.
@@ -91,8 +91,11 @@ def main() -> int:
     ap.add_argument("--prefill-ms", type=float, default=0.0, help="Duration of one prefill step")
     ap.add_argument("--untagged", action="store_true", help="Speak the id-less one-request protocol")
     ap.add_argument("--log", default=None, help="Append every received command line (first 160 chars) to this file")
+    ap.add_argument("--advertise-slots", type=int, default=0,
+                    help="Report this many slots in READY while serving --slots: as if another client held the rest")
     args, _unknown = ap.parse_known_args()  # serve.py may append engine flags such as --allow-sampling
     n_slots = 1 if args.untagged else max(1, args.slots)
+    ready_slots = args.advertise_slots or n_slots
 
     out = sys.stdout
     log = open(args.log, "a", encoding="utf-8") if args.log else None
@@ -116,11 +119,13 @@ def main() -> int:
     else:
         send(f"[slots] slots={n_slots} slot_ctx={args.slot_ctx} kv=INT8 per_slot_state_mib=423.0 total_state_mib={423.0 * n_slots:.1f} "
              f"experts_resident=10240/10240 expert_offload=none vram_used_mib=21000 vram_total_mib=24576")
-        send(f"READY slots={n_slots} slot_ctx={args.slot_ctx}")
+        send(f"READY slots={ready_slots} slot_ctx={args.slot_ctx}")
 
     active: Deque[Session] = deque()
     switches = 0
+    switches_mid_prefill = 0
     last_rid: Optional[str] = None
+    last_in_prefill = False
 
     def tag(rid: str) -> str:
         return "" if args.untagged else f" {rid}"
@@ -142,7 +147,7 @@ def main() -> int:
             return False
         if cmd == "STAT":
             send(f"STAT slots={n_slots} busy={len(active)} slot_ctx={args.slot_ctx} switches={switches} "
-                 f"switch_ms_avg=0.000 switch_ms_last=0.000")
+                 f"switches_mid_prefill={switches_mid_prefill} switch_ms_avg=0.000 switch_ms_last=0.000")
             return True
         rest = parts[1:]
         if args.untagged:
@@ -208,14 +213,17 @@ def main() -> int:
         s = active[0]
         if last_rid is not None and last_rid != s.rid:
             switches += 1
+            switches_mid_prefill += last_in_prefill
         last_rid = s.rid
         if s.pf_left > 0:
             time.sleep(args.prefill_ms / 1000.0)
             s.pf_left -= min(args.prefill_chunk, s.pf_left)
+            last_in_prefill = s.pf_left > 0
             if s.pf_left == 0:
                 s.pf_sec = max(time.monotonic() - s.t0, 1e-9)
                 s.t_dec0 = time.monotonic()
         else:
+            last_in_prefill = False
             time.sleep(s.step_s)
             chunk = s.script[s.out_n:s.out_n + max(1, args.step_tokens)]
             s.out_n += len(chunk)

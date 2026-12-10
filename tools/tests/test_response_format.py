@@ -76,6 +76,11 @@ class Extractor(unittest.TestCase):
         self.assertEqual(extract('Theo mẫu {id, name}: {"id": "l1"}', "object"), '{"id": "l1"}')
         self.assertEqual(extract('[note] {"id": "l1"}', "object"), '{"id": "l1"}')
 
+    def test_unclosed_or_mismatched_brackets_before_the_answer_do_not_hide_it(self) -> None:
+        self.assertEqual(extract('Use {x like this. Answer: {"a": 1}', "object"), '{"a": 1}')
+        self.assertEqual(extract('Note [1 see below\n{"a": 1}', "object"), '{"a": 1}')
+        self.assertEqual(extract('{"a": [1}  {"b": 2}', "object"), '{"b": 2}')
+
     def test_no_json_or_cut_off_json_gives_none(self) -> None:
         self.assertIsNone(extract("Tôi không chắc.", "object"))
         self.assertIsNone(extract("", "object"))
