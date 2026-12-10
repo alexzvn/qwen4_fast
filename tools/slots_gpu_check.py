@@ -4,7 +4,9 @@ GPU validation of parallel slots in `qwen4_fast_iq` (run on the target GPU; need
 
 Stages:
   a  `--slots 1` build vs a baseline build (binary from `main`): same tokens, same speed
-  b  every request served together with others (2 and 4 at once) returns the tokens it returns alone
+  b  every request served together with others (2 and 4 at once) returns the tokens it returns alone; each
+     group must show slot switches, and one pass switches after every step (--slot-quantum-steps 1) and
+     must park a session between two prefill chunks
   c  decode tok/s per request and in aggregate at 1 / 2 / 4 concurrent chat-like requests
   d  time to first token under load, and a long prefill not stalling a running stream
   e  VRAM report and expert residency (also for the extra --vram-ctx sizes)
@@ -103,21 +105,23 @@ def gpu_memory_used_mib() -> Optional[int]:
         return None
 
 
-def engine_cmd(args: argparse.Namespace, binary: str, slots: int, ctx: int) -> Tuple[List[str], bool]:
+def engine_cmd(args: argparse.Namespace, binary: str, slots: int, ctx: int, quantum_steps: int = 0) -> Tuple[List[str], bool]:
     """Engine command line as serve.py builds it, for `binary`; and whether that binary samples (GEN_S)."""
     cmd, _desc = serve.build_default_engine_cmd(
         repo_root=REPO_ROOT, models_dir=Path(args.models_dir).expanduser(), track=args.track, prec_flag="--fp6",
         max_seq=ctx, kv_mode=args.kv, expert_profile=None, slots=slots, slot_ctx=ctx if slots > 1 else None,
     )
     cmd[0] = binary
+    if quantum_steps > 0:
+        cmd.extend(["--slot-quantum-steps", str(quantum_steps)])
     sampling = serve.binary_supports_sampling(binary)
     if sampling:
         cmd.append("--allow-sampling")
     return cmd, sampling
 
 
-def start_worker(args: argparse.Namespace, binary: str, slots: int, ctx: int) -> "serve.EngineWorker":
-    cmd, sampling = engine_cmd(args, binary, slots, ctx)
+def start_worker(args: argparse.Namespace, binary: str, slots: int, ctx: int, quantum_steps: int = 0) -> "serve.EngineWorker":
+    cmd, sampling = engine_cmd(args, binary, slots, ctx, quantum_steps)
     return serve.EngineWorker(cmd, default_mode="hybrid", sampling_enabled=sampling, max_queue=64, queue_timeout=1800.0)
 
 
@@ -132,12 +136,17 @@ class Case:
         self.seed = seed
 
 
-def run_case(worker: "serve.EngineWorker", case: Case, stop_ids: List[int], lease: Optional["serve.SlotLease"] = None,
-             on_tokens: Any = None) -> Dict[str, Any]:
-    """Run one request to its end. Times are time.monotonic() seconds."""
+REQUEST_TIMEOUT_S = 900.0  # set from --request-timeout
+
+
+def run_case(worker: "serve.EngineWorker", case: Case, stop_ids: List[int], on_tokens: Any = None) -> Dict[str, Any]:
+    """Run one request to its end, or cancel it after REQUEST_TIMEOUT_S. Times are time.monotonic() seconds."""
     res: Dict[str, Any] = {"name": case.name, "prompt_tokens": len(case.prompt), "tokens": [], "token_times": []}
+    deadline = time.monotonic() + REQUEST_TIMEOUT_S
+    lease: Optional["serve.SlotLease"] = None
     try:
-        lease = lease or worker.acquire()
+        # The lease polls this while it waits for a slot and for tokens, so a hung engine cannot hang the check.
+        lease = worker.acquire(client_gone=lambda: time.monotonic() > deadline)
         res["t_start"] = time.monotonic()
         sampling = {"temperature": case.temperature, "top_p": 0.95 if case.temperature > 0 else 1.0,
                     "top_k": 20 if case.temperature > 0 else 0, "seed": case.seed}
@@ -150,11 +159,15 @@ def run_case(worker: "serve.EngineWorker", case: Case, stop_ids: List[int], leas
                 res["token_times"].append((now, len(payload)))
                 if on_tokens is not None:
                     on_tokens(lease, res)
-        res["t_end"] = time.monotonic()
+    except serve.ClientGone:
+        res["error"] = f"no result within {REQUEST_TIMEOUT_S:g} s (request cancelled)"
     except Exception as e:  # a failed request is a finding, not a crash of the check
         res["error"] = f"{type(e).__name__}: {e}"
-        res.setdefault("t_start", time.monotonic())
-        res["t_end"] = time.monotonic()
+    finally:
+        if lease is not None:
+            lease.release()  # also when the request never reached the engine
+    res.setdefault("t_start", time.monotonic())
+    res["t_end"] = time.monotonic()
     return res
 
 
@@ -176,7 +189,10 @@ def timing(res: Dict[str, Any]) -> Dict[str, Any]:
 
 def run_group(worker: "serve.EngineWorker", cases: List[Case], stop_ids: List[int], stagger: float = 0.0) -> List[Dict[str, Any]]:
     """Run the cases at the same time (each `stagger` seconds after the previous one)."""
-    results: List[Dict[str, Any]] = [{} for _ in cases]
+    now = time.monotonic()
+    results: List[Dict[str, Any]] = [
+        {"name": c.name, "prompt_tokens": len(c.prompt), "tokens": [], "token_times": [], "t_start": now, "t_end": now,
+         "error": "request thread did not finish"} for c in cases]
     start = threading.Barrier(len(cases))
 
     def work(i: int) -> None:
@@ -185,11 +201,12 @@ def run_group(worker: "serve.EngineWorker", cases: List[Case], stop_ids: List[in
             time.sleep(i * stagger)
         results[i] = run_case(worker, cases[i], stop_ids)
 
-    threads = [threading.Thread(target=work, args=(i,)) for i in range(len(cases))]
+    threads = [threading.Thread(target=work, args=(i,), daemon=True) for i in range(len(cases))]
     for t in threads:
         t.start()
+    give_up = time.monotonic() + 2 * REQUEST_TIMEOUT_S + 60.0  # queue wait + generation, each bounded by run_case
     for t in threads:
-        t.join()
+        t.join(max(0.0, give_up - time.monotonic()))
     return results
 
 
@@ -214,11 +231,11 @@ def compare(reference: Dict[str, Any], got: Dict[str, Any]) -> Dict[str, Any]:
     return out
 
 
-def stat_totals(worker: "serve.EngineWorker") -> Tuple[int, float]:
-    """(slot switches so far, total milliseconds spent switching)."""
+def stat_totals(worker: "serve.EngineWorker") -> Tuple[int, float, int]:
+    """(slot switches so far, total milliseconds spent switching, switches that parked a session mid-prefill)."""
     stat = worker.engine_stat()
     switches = int(stat.get("switches", 0))
-    return switches, switches * float(stat.get("switch_ms_avg", 0.0))
+    return switches, switches * float(stat.get("switch_ms_avg", 0.0)), int(stat.get("switches_mid_prefill", 0))
 
 
 def parity_cases(tok: Any, args: argparse.Namespace) -> List[Case]:
@@ -279,50 +296,92 @@ def stage_a(args: argparse.Namespace, cases: List[Case], stop_ids: List[int], re
     return new
 
 
+def parity_groups(worker: "serve.EngineWorker", usable: List[Case], solo: Dict[str, Dict[str, Any]], stop_ids: List[int],
+                  n: int) -> Dict[str, Any]:
+    """Serve every case together with n-1 others and compare its tokens with the ones it produced alone."""
+    results: List[Dict[str, Any]] = []
+    group_switches: List[int] = []
+    mid0 = stat_totals(worker)[2]
+    # Mixed groups so short and long prompts, and all decode modes, share the GPU; twice, started together
+    # and then 0.3 s apart so one request's prefill overlaps the others' decode.
+    order = usable[::2] + usable[1::2]
+    for stagger in (0.0, 0.3):
+        for g in range(0, len(order), n):
+            group = order[g:g + n]
+            while len(group) < n:
+                group.append(order[(g + len(group)) % len(order)])
+            before = stat_totals(worker)[0]
+            got = run_group(worker, group, stop_ids, stagger)
+            group_switches.append(stat_totals(worker)[0] - before)
+            for case, res in zip(group, got):
+                cmp = compare(solo[case.name], res)
+                cmp.update(stagger_s=stagger, group_slot_switches=group_switches[-1])
+                results.append(cmp)
+    level = {
+        "requests": len(results),
+        "identical": all(c["match"] for c in results),
+        "mismatches": [c for c in results if not c["match"]],
+        "groups": len(group_switches),
+        "slot_switches": sum(group_switches),
+        "switches_mid_prefill": stat_totals(worker)[2] - mid0,
+        # Identical tokens prove nothing unless the sessions really took turns on the GPU.
+        "groups_without_switch": sum(1 for s in group_switches if s == 0),
+    }
+    level["pass"] = level["identical"] and level["groups_without_switch"] == 0
+    return level
+
+
 def stage_b(worker: "serve.EngineWorker", cases: List[Case], stop_ids: List[int], levels: List[int],
-            slots1: Dict[str, Dict[str, Any]], report: Dict[str, Any]) -> None:
+            slots1: Dict[str, Dict[str, Any]], report: Dict[str, Any]) -> Tuple[List[Case], Dict[str, Dict[str, Any]]]:
+    """Returns the cases this engine can run and their solo results, for the one-step-quantum pass."""
     stage: Dict[str, Any] = {"levels": {}}
     report["b_concurrent_vs_solo"] = stage
     usable = [c for c in cases if worker.sampling_enabled or c.temperature == 0]
     solo = {c.name: run_case(worker, c, stop_ids) for c in usable}
+    # Comparing against solo only means something if the engine repeats itself when nothing else runs.
+    again = [compare(solo[c.name], run_case(worker, c, stop_ids)) for c in usable]
+    stage["solo_repeatable"] = {"identical": all(c["match"] for c in again), "mismatches": [c for c in again if not c["match"]]}
     if slots1:
         vs1 = [compare(slots1[n], r) for n, r in solo.items() if n in slots1]
         stage["solo_vs_slots1_build"] = {"identical": all(c["match"] for c in vs1), "mismatches": [c for c in vs1 if not c["match"]]}
     for n in levels:
-        if n < 2:
-            continue
-        results: List[Dict[str, Any]] = []
-        # Mixed groups so short and long prompts, and all decode modes, share the GPU; twice, started together
-        # and then 0.3 s apart so one request's prefill overlaps the others' decode.
-        order = usable[::2] + usable[1::2]
-        for stagger in (0.0, 0.3):
-            for g in range(0, len(order), n):
-                group = order[g:g + n]
-                while len(group) < n:
-                    group.append(order[(g + len(group)) % len(order)])
-                for case, res in zip(group, run_group(worker, group, stop_ids, stagger)):
-                    cmp = compare(solo[case.name], res)
-                    cmp["stagger_s"] = stagger
-                    results.append(cmp)
-        stage["levels"][str(n)] = {
-            "requests": len(results),
-            "identical": all(c["match"] for c in results),
-            "mismatches": [c for c in results if not c["match"]],
-        }
-    # Repo gate A: greedy speculative decoding matches plain decoding token for token, here with
-    # every slot busy and the two modes interleaved step by step.
-    greedy = [c for c in usable if c.temperature == 0][: 2 * max(levels)]
-    if greedy and max(levels) >= 2:
-        plain = [Case(c.name, c.prompt, c.max_new, mode="nospec") for c in greedy[::2]]
-        mixed = [x for pair in zip(greedy[1::2], plain) for x in pair]
-        gate = [compare(solo[case.name], res) for case, res in zip(mixed, run_group(worker, mixed, stop_ids, 0.0)) if case.mode == "nospec"]
-        stage["nospec_vs_hybrid"] = {"requests": len(gate), "identical": all(c["match"] for c in gate),
-                                     "mismatches": [c for c in gate if not c["match"]]}
-    ok = all(lv["identical"] for lv in stage["levels"].values())
-    for extra in ("solo_vs_slots1_build", "nospec_vs_hybrid"):
-        if extra in stage:
-            ok = ok and stage[extra]["identical"]
+        if n >= 2:
+            stage["levels"][str(n)] = parity_groups(worker, usable, solo, stop_ids, n)
+    # Not a slots check (no "pass"): the repo's gate that greedy speculative decoding equals plain decoding,
+    # each run alone. A mismatch here is a decoding bug that exists without slots too.
+    pairs = [(solo[c.name.replace("/hybrid/", "/nospec/")], solo[c.name]) for c in usable
+             if c.mode == "hybrid" and c.temperature == 0 and c.name.replace("/hybrid/", "/nospec/") in solo]
+    gate = [compare(plain, spec) for plain, spec in pairs]
+    report["info_nospec_vs_hybrid_solo"] = {"requests": len(gate), "identical": all(c["match"] for c in gate),
+                                            "mismatches": [c for c in gate if not c["match"]]}
+    ok = all(lv["pass"] for lv in stage["levels"].values()) and stage["solo_repeatable"]["identical"]
+    if "solo_vs_slots1_build" in stage:
+        ok = ok and stage["solo_vs_slots1_build"]["identical"]
     stage["pass"] = ok and bool(stage["levels"])
+    return usable, solo
+
+
+def stage_b_quantum1(args: argparse.Namespace, usable: List[Case], solo: Dict[str, Dict[str, Any]], stop_ids: List[int],
+                     n: int, report: Dict[str, Any]) -> None:
+    """The parity groups again on an engine that switches slots after every prefill chunk and decode step."""
+    stage = report["b_concurrent_vs_solo"]
+    try:
+        worker = start_worker(args, args.engine, args.slots, args.slot_ctx, quantum_steps=1)
+    except RuntimeError as e:
+        stage["quantum_steps_1"] = {"pass": False, "error": f"engine did not start with --slot-quantum-steps 1: {e}"}
+        stage["pass"] = False
+        return
+    try:
+        level = parity_groups(worker, usable, solo, stop_ids, n)
+    finally:
+        worker.stop()
+    level["concurrency"] = n
+    if level["switches_mid_prefill"] == 0:
+        level["pass"] = False
+        level["error"] = ("no session was parked between two prefill chunks, so an interrupted prefill was not tested: "
+                          "raise --prompt-tokens above the engine's prefill chunk (2048 tokens on a 24 GB GPU)")
+    stage["quantum_steps_1"] = level
+    stage["pass"] = stage["pass"] and level["pass"]
 
 
 def stage_c_d(worker: "serve.EngineWorker", tok: Any, args: argparse.Namespace, stop_ids: List[int],
@@ -337,11 +396,12 @@ def stage_c_d(worker: "serve.EngineWorker", tok: Any, args: argparse.Namespace, 
     single_tps: Optional[float] = None
     for n in levels:
         rounds: List[Dict[str, Any]] = []
-        for r in range(args.bench_rounds):
-            group = [bench[(r + i) % len(bench)] for i in range(n)]
-            sw0, ms0 = stat_totals(worker)
+        # Every level serves the same prompts (all of `bench`, in groups of n), so the levels compare like with like.
+        for g in list(range(0, len(bench), n)) * args.bench_rounds:
+            group = [bench[(g + i) % len(bench)] for i in range(n)]
+            sw0, ms0, _ = stat_totals(worker)
             results = run_group(worker, group, stop_ids)
-            sw1, ms1 = stat_totals(worker)
+            sw1, ms1, _ = stat_totals(worker)
             ok = [x for x in results if not x.get("error") and x["token_times"]]
             if not ok:
                 rounds.append({"error": [x.get("error") for x in results]})
@@ -535,11 +595,21 @@ def summarize(report: Dict[str, Any]) -> List[str]:
                         f"decode speed ratio mean={a.get('decode_speed_ratio_mean')} min={a.get('decode_speed_ratio_min')}"))
     b = report.get("b_concurrent_vs_solo")
     if b:
-        parts = [f"{n} at once: {lv['requests'] - len(lv['mismatches'])}/{lv['requests']} identical" for n, lv in b["levels"].items()]
-        if "nospec_vs_hybrid" in b:
-            g = b["nospec_vs_hybrid"]
-            parts.append(f"nospec vs hybrid while interleaved: {g['requests'] - len(g['mismatches'])}/{g['requests']} identical")
+        parts = [f"solo repeatable={b['solo_repeatable']['identical']}"]
+        for n, lv in list(b["levels"].items()) + ([("every step, " + str(b["quantum_steps_1"].get("concurrency")), b["quantum_steps_1"])]
+                                                  if "quantum_steps_1" in b else []):
+            if "requests" not in lv:
+                parts.append(f"{n} at once: {lv.get('error')}")
+                continue
+            parts.append(f"{n} at once: {lv['requests'] - len(lv['mismatches'])}/{lv['requests']} identical, "
+                         f"{lv['slot_switches']} switches ({lv['switches_mid_prefill']} mid-prefill), "
+                         f"{lv['groups_without_switch']}/{lv['groups']} groups never switched"
+                         + (f" [{lv['error']}]" if lv.get("error") else ""))
         lines.append(f"[b] concurrent vs solo: {mark(b['pass'])}  " + "; ".join(parts))
+    g = report.get("info_nospec_vs_hybrid_solo")
+    if g:
+        lines.append(f"    (not a slots check) greedy hybrid vs nospec, each alone: "
+                     f"{g['requests'] - len(g['mismatches'])}/{g['requests']} identical")
     c = report.get("c_throughput")
     if c:
         lines.append(f"[c] throughput: {mark(c['pass'])}  aggregate loss at max concurrency = {c.get('aggregate_loss_pct_at_max')}% (target < 10%)")
@@ -580,7 +650,8 @@ def main() -> int:
     ap.add_argument("--baseline-engine", default=None, help="Engine binary built from `main` (stage a); omit to skip that comparison")
     ap.add_argument("--models-dir", default=str(Path.home() / ".qwen4_fast" / "models"))
     ap.add_argument("--track", default="ud_iq4_xs", choices=["ud_iq4_xs", "iq3_xxs"])
-    ap.add_argument("--kv", default=None, choices=["bf16", "int8", "int4"], help="KV precision (default: as serve.py picks)")
+    ap.add_argument("--kv", default="int8", choices=["bf16", "int8", "int4"],
+                    help="KV precision of every engine started here (default: int8, so the 1-slot and N-slot runs use the same one)")
     ap.add_argument("--slots", type=int, default=4, help="Slots of the engine under test")
     ap.add_argument("--slot-ctx", type=int, default=32768, help="Per-slot context of the engine under test")
     ap.add_argument("--single-ctx", type=int, default=65536, help="--max-seq of the single-slot runs in stage a")
@@ -593,8 +664,11 @@ def main() -> int:
     ap.add_argument("--long-prompt-tokens", type=int, default=16000, help="Prompt size of the long prefill in stage d")
     ap.add_argument("--cancel-tokens", type=int, default=600, help="Output tokens of the long requests in stage f")
     ap.add_argument("--stages", default="a,b,c,d,e,f")
+    ap.add_argument("--request-timeout", type=float, default=900.0, help="Seconds before a request without a result is cancelled and counted as failed")
     ap.add_argument("--out", default="slots_gpu_check.json")
     args = ap.parse_args()
+    global REQUEST_TIMEOUT_S
+    REQUEST_TIMEOUT_S = args.request_timeout
 
     stages = {s.strip() for s in args.stages.split(",") if s.strip()}
     levels = sorted({int(x) for x in args.concurrency.split(",") if x.strip()})
@@ -619,6 +693,7 @@ def main() -> int:
         slots1 = stage_a(args, cases, stop_ids, report)
 
     vram: Dict[str, Any] = {"configs": []}
+    parity: Optional[Tuple[List[Case], Dict[str, Dict[str, Any]]]] = None
     if stages & {"b", "c", "d", "e", "f"}:
         try:
             worker = start_worker(args, args.engine, args.slots, args.slot_ctx)
@@ -630,13 +705,15 @@ def main() -> int:
                 vram["configs"].append({"slots": worker.slots, "slot_ctx": worker.slot_ctx, "ready": True,
                                         "report": worker.slot_report, "nvidia_smi_used_mib": gpu_memory_used_mib()})
                 if "b" in stages:
-                    stage_b(worker, cases, stop_ids, levels, slots1, report)
+                    parity = stage_b(worker, cases, stop_ids, levels, slots1, report)
                 if stages & {"c", "d"}:
                     stage_c_d(worker, tok, args, stop_ids, levels, report)
                 if "f" in stages:
                     stage_f(worker, tok, args, stop_ids, report)
             finally:
                 worker.stop()
+        if parity is not None and max(levels) >= 2:
+            stage_b_quantum1(args, parity[0], parity[1], stop_ids, max(levels), report)
     if "e" in stages:
         for ctx in [int(x) for x in args.vram_ctx.split(",") if x.strip()]:
             if ctx != args.slot_ctx:
