@@ -22,10 +22,13 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import queue
 import re
+import select
 import shlex
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -35,10 +38,11 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import webbrowser
+from collections import deque
 from html.parser import HTMLParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 
 STOP_TOKEN_IM_END = 248046      # <|im_end|>
@@ -226,8 +230,10 @@ def build_default_engine_cmd(
     max_seq: Optional[int],
     kv_mode: Optional[str],
     expert_profile: Optional[str],
+    slots: int = 1,
+    slot_ctx: Optional[int] = None,
 ) -> Tuple[List[str], str]:
-    """Auto-detect binary, weights, KV precision, and 12 GB / 16 GB expert profile."""
+    """Auto-detect binary, weights, KV precision, and 12 GB / 16 GB expert profile. `slots` / `slot_ctx` apply to the CUDA IQ engine."""
     if sys.platform == "darwin" or track == "metal":
         chip, mem_gb = detect_apple_silicon()
         metal_bin = repo_root / "qwen4_fast_metal"
@@ -301,13 +307,14 @@ def build_default_engine_cmd(
     if not binary.exists():
         raise FileNotFoundError(f"Engine binary not found: {binary}. Run deploy.sh / deploy.ps1 first.")
     is_ud_iq4 = (track == "ud_iq4_xs")
-    seq = max_seq or (32768 if (0 < vram_mb < 11000) else 65536)
+    # Every slot holds a full context of sequence state in VRAM, so several slots default to 32K each and INT8 KV.
+    seq = slot_ctx or max_seq or (32768 if (slots > 1 or 0 < vram_mb < 11000) else 65536)
     if kv_mode:
         kv = kv_mode
     elif is_ud_iq4:
         # 4-bit UD-IQ4_XS fits 100% of 10,240 experts in 24 GB VRAM (20.77 / 23.56 GiB) with INT8 KV!
         kv = "bf16" if vram_mb >= 32000 else "int8"
-    elif vram_mb >= 22000:
+    elif vram_mb >= (32000 if slots > 1 else 22000):
         kv = "bf16"
     else:
         kv = "int8"
@@ -326,6 +333,8 @@ def build_default_engine_cmd(
         "--kv", kv,
         "--serve-stdin",
     ]
+    if slots > 1:
+        cmd.extend(["--slots", str(slots), "--slot-ctx", str(seq)])
     prof = expert_profile
     if not prof and 0 < vram_mb < (22000 if is_ud_iq4 else 15000):
         cand_a = repo_root / "profiles" / "expert_profile_q4ep.bin"
@@ -336,7 +345,8 @@ def build_default_engine_cmd(
             prof = str(cand_b)
     if prof:
         cmd.extend(["--expert-profile", prof])
-    desc = f"{'ud_iq4_xs' if is_ud_iq4 else 'iq3_xxs'} (kv={kv}, max_seq={seq}, gpu={gpu_name or 'CUDA'})"
+    slots_desc = f", slots={slots}x{seq}" if slots > 1 else ""
+    desc = f"{'ud_iq4_xs' if is_ud_iq4 else 'iq3_xxs'} (kv={kv}, max_seq={seq}{slots_desc}, gpu={gpu_name or 'CUDA'})"
     return cmd, desc
 
 
@@ -503,66 +513,157 @@ class IncrementalDecoder:
         return text
 
 
-class EngineWorker:
-    """Thread-safe manager around the persistent `--serve-stdin` CUDA engine process."""
+_JSON_FENCE_RE = re.compile(r"```[A-Za-z0-9_-]*[ \t]*\r?\n(.*?)```", re.DOTALL)
+_JSON_START_RE = re.compile(r"[\[{]")
+_JSON_ONLY_RULE = "no code fences, no explanation, no text before or after the JSON"
 
-    def __init__(self, cmd: List[str], default_mode: str = "hybrid", sampling_enabled: bool = False):
-        self.cmd = cmd
-        self.default_mode = default_mode
-        self.sampling_enabled = sampling_enabled
-        self.proc: Optional[subprocess.Popen[str]] = None
-        self.lock = threading.Lock()
-        self.start()
 
-    def start(self) -> None:
-        self.stop()
-        env = os.environ.copy()
-        if sys.platform.startswith("linux"):
-            # Expose pip-installed nvidia-cublas-cu12 / nvidia-cuda-runtime-cu12 libs if present
-            import site
-            extra_libs: List[str] = []
-            for sp in site.getsitepackages() + [site.getusersitepackages()]:
-                nv = Path(sp) / "nvidia"
-                if nv.is_dir():
-                    for lib_dir in nv.glob("*/lib"):
-                        if lib_dir.is_dir():
-                            extra_libs.append(str(lib_dir))
-            if extra_libs:
-                cur_ld = env.get("LD_LIBRARY_PATH", "")
-                env["LD_LIBRARY_PATH"] = ":".join(extra_libs + ([cur_ld] if cur_ld else []))
-        print(f"[serve] Starting engine: {' '.join(shlex.quote(c) for c in self.cmd)}", flush=True)
-        self.proc = subprocess.Popen(
-            self.cmd,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=sys.stderr,
-            text=True,
-            bufsize=1,
-            env=env,
+def parse_response_format(raw: Any) -> Optional[Dict[str, Any]]:
+    """OpenAI `response_format` -> {"type", "want", "name", "schema"}; None for absent or {"type": "text"}."""
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ValueError("`response_format` must be an object")
+    rf_type = raw.get("type")
+    if rf_type == "text":
+        return None
+    if rf_type == "json_object":
+        return {"type": rf_type, "want": "object", "name": "", "schema": None}
+    if rf_type == "json_schema":
+        js = raw.get("json_schema")
+        if not isinstance(js, dict):
+            raise ValueError("`response_format.json_schema` must be an object")
+        schema = js.get("schema")
+        if schema is not None and not isinstance(schema, dict):
+            raise ValueError("`response_format.json_schema.schema` must be an object")
+        root = schema.get("type") if schema else "object"
+        return {
+            "type": rf_type,
+            "want": root if root in ("object", "array") else None,
+            "name": str(js.get("name") or ""),
+            "schema": schema,
+        }
+    raise ValueError(f"Unsupported `response_format.type`: {rf_type!r} (use text, json_object or json_schema)")
+
+
+def add_json_instruction(messages: List[Dict[str, Any]], resp_fmt: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Copy of `messages` whose system prompt also demands the JSON answer `resp_fmt` describes."""
+    if resp_fmt["schema"] is None:
+        rule = f"Respond with exactly one valid JSON object and nothing else: {_JSON_ONLY_RULE}."
+    else:
+        named = f" `{resp_fmt['name']}`" if resp_fmt["name"] else ""
+        rule = (
+            f"Respond with exactly one JSON value that conforms to the JSON Schema{named} below and nothing else: "
+            f"{_JSON_ONLY_RULE}.\nJSON Schema:\n{json.dumps(resp_fmt['schema'], ensure_ascii=False)}"
         )
-        assert self.proc.stdout is not None
-        while True:
-            line = self.proc.stdout.readline()
-            if not line:
-                rc = self.proc.wait()
-                raise RuntimeError(f"Engine exited before READY (rc={rc})")
-            s = line.strip()
-            if s == "READY":
-                print("[serve] Engine READY (weights resident in VRAM).", flush=True)
-                return
-            if s:
-                print(f"[engine] {s}", flush=True)
+    out = list(messages)
+    for i, m in enumerate(out):
+        if isinstance(m, dict) and m.get("role") == "system":
+            content = m.get("content")
+            if isinstance(content, list):
+                content = content + [{"type": "text", "text": rule}]
+            else:
+                content = f"{content}\n\n{rule}" if content else rule
+            out[i] = {**m, "content": content}
+            return out
+    out.insert(0, {"role": "system", "content": rule})
+    return out
 
-    def stop(self) -> None:
-        if self.proc is not None and self.proc.poll() is None:
+
+def _balanced_end(text: str, start: int) -> int:
+    """Index just past the bracket closing text[start], or -1. Brackets inside JSON strings do not count."""
+    depth = 0
+    in_str = False
+    i = start
+    while i < len(text):
+        ch = text[i]
+        if in_str:
+            if ch == "\\":
+                i += 1
+            elif ch == '"':
+                in_str = False
+        elif ch == '"':
+            in_str = True
+        elif ch in "{[":
+            depth += 1
+        elif ch in "}]":
+            depth -= 1
+            if depth == 0:
+                return i + 1
+        i += 1
+    return -1
+
+
+def _first_json_value(text: str, want: Optional[str]) -> Optional[str]:
+    """Source text of the first top-level JSON object/array in `text` that parses (`want` restricts the kind)."""
+    pos = 0
+    while True:
+        m = _JSON_START_RE.search(text, pos)
+        if m is None:
+            return None
+        end = _balanced_end(text, m.start())
+        if end < 0:
+            return None  # never closed (truncated answer): whatever follows is nested in it, not top-level
+        cand = text[m.start():end]
+        if want is None or (cand[0] == "{") == (want == "object"):
             try:
-                assert self.proc.stdin is not None
-                self.proc.stdin.write("QUIT\n")
-                self.proc.stdin.flush()
-                self.proc.wait(timeout=5)
-            except Exception:
-                self.proc.kill()
-        self.proc = None
+                json.loads(cand)
+            except ValueError:
+                pass
+            else:
+                return cand
+        pos = end
+
+
+def extract_json_text(text: str, want: Optional[str] = None) -> Optional[str]:
+    """
+    The JSON answer inside a model reply, as text `json.loads` accepts, or None when there is none.
+    Qwen4 tends to wrap the answer in a ```json fence and (thinking on) to add prose after it.
+    `want` is "object", "array" or None (any JSON value when the whole reply is JSON).
+    """
+    s = text.strip()
+    if not s:
+        return None
+    try:
+        val = json.loads(s)
+    except ValueError:
+        pass
+    else:
+        if want is None or isinstance(val, dict if want == "object" else list):
+            return s
+    for m in _JSON_FENCE_RE.finditer(s):
+        found = _first_json_value(m.group(1), want)
+        if found is not None:
+            return found
+    return _first_json_value(s, want)
+
+
+CLIENT_POLL_SEC = 0.25
+
+
+class QueueFull(Exception):
+    """Every slot is busy and --max-queue requests are already waiting."""
+
+
+class QueueTimeout(Exception):
+    """A queued request waited --queue-timeout seconds without getting a slot."""
+
+
+class ClientGone(ConnectionResetError):
+    """The HTTP client closed its connection before its request finished."""
+
+
+class SlotLease:
+    """One engine slot, held for one generation. Used by the request's handler thread only."""
+
+    def __init__(self, worker: "EngineWorker", client_gone: Optional[Callable[[], bool]]):
+        self.worker = worker
+        self.client_gone = client_gone
+        self.rid: Optional[str] = None  # engine request id once the generation was sent
+        self.proc: Optional[subprocess.Popen[str]] = None
+        self.events: "queue.Queue[Tuple[str, Any]]" = queue.Queue()
+        self.finished = False  # terminal event consumed, or slot given back unused
+        self.cancel_sent = False
 
     def stream_tokens(
         self,
@@ -577,74 +678,304 @@ class EngineWorker:
     ) -> Iterable[Tuple[str, Any]]:
         """
         Yield ('tokens', [id, ...]) as each speculative verify step completes,
-        ending with ('done', stats_dict) or raising RuntimeError on ERR.
+        ending with ('done', stats_dict) or raising ValueError on ERR.
+        Leaving the generator early cancels the generation in the engine.
         """
-        use_mode = mode or self.default_mode
+        w = self.worker
+        use_mode = mode or w.default_mode
         stops_csv = ",".join(str(x) for x in stop_ids) if stop_ids else "-"
         prompt_csv = ",".join(str(x) for x in prompt_ids)
-        if self.sampling_enabled:
+        if w.sampling_enabled:
             eff_seed = int(seed) if seed is not None else (int.from_bytes(os.urandom(8), "little") & ((1 << 63) - 1))
-            req_line = (
-                f"GEN_S {use_mode} {max_new} {float(temperature):.6g} {float(top_p):.6g} "
-                f"{int(top_k)} {eff_seed} {stops_csv} {prompt_csv}\n"
+            cmd = "GEN_S"
+            args = (
+                f"{use_mode} {max_new} {float(temperature):.6g} {float(top_p):.6g} "
+                f"{int(top_k)} {eff_seed} {stops_csv} {prompt_csv}"
             )
         else:
-            req_line = f"GEN {use_mode} {max_new} {stops_csv} {prompt_csv}\n"
+            cmd = "GEN"
+            args = f"{use_mode} {max_new} {stops_csv} {prompt_csv}"
+        w._send_gen(self, cmd, args)
+        next_poll = time.monotonic() + CLIENT_POLL_SEC
+        try:
+            while True:
+                try:
+                    kind, payload = self.events.get(timeout=CLIENT_POLL_SEC)
+                except queue.Empty:
+                    kind, payload = "", None
+                if kind == "done":
+                    self.finished = True
+                    yield (kind, payload)
+                    return
+                if kind == "err":
+                    self.finished = True
+                    raise ValueError(payload)
+                if kind == "crash":
+                    self.finished = True
+                    raise RuntimeError(f"Engine process crashed mid-generation (rc={payload})")
+                # Non-stream and buffered replies write nothing until the end, so a closed socket is polled for.
+                if self.client_gone is not None and not self.cancel_sent and time.monotonic() >= next_poll:
+                    if self.client_gone():
+                        raise ClientGone("client disconnected")
+                    next_poll = time.monotonic() + CLIENT_POLL_SEC
+                if kind:
+                    yield (kind, payload)
+        finally:
+            self.cancel()
 
-        with self.lock:
+    def cancel(self) -> None:
+        """Stop the generation now; its ('done', stats) still arrives. No-op once finished or never sent."""
+        if self.rid is None or self.finished or self.cancel_sent:
+            return
+        self.cancel_sent = True
+        self.worker._send_cancel(self)
+
+    def release(self) -> None:
+        """Give the slot back: at once if no generation was sent, else as soon as the engine confirms the stop."""
+        if self.rid is None:
+            if not self.finished:
+                self.finished = True
+                self.worker._free_slot()
+            return
+        self.cancel()
+
+
+class EngineWorker:
+    """
+    Multiplexer around the persistent `--serve-stdin` engine process.
+
+    Up to `slots` requests generate at once (the engine time-slices them); further requests wait in a FIFO
+    queue of at most `max_queue` for up to `queue_timeout` seconds. One reader thread routes engine output
+    lines to the request they belong to.
+
+    Two wire protocols, told apart by the engine's READY line:
+      `READY slots=N slot_ctx=T`  id-tagged (`qwen4_fast_iq`): `GEN <id> ...` / `CANCEL <id>` in,
+                                   `T <id> ...` / `DONE <id> ...` / `ERR <id> ...` out.
+      `READY`                      untagged, one request at a time (`qwen4_fast`, `qwen4_fast_metal`): no CANCEL,
+                                   so an abandoned request holds the slot until the engine finishes it.
+    """
+
+    def __init__(
+        self,
+        cmd: List[str],
+        default_mode: str = "hybrid",
+        sampling_enabled: bool = False,
+        max_queue: int = 32,
+        queue_timeout: float = 120.0,
+    ):
+        self.cmd = cmd
+        self.default_mode = default_mode
+        self.sampling_enabled = sampling_enabled
+        self.max_queue = max(0, int(max_queue))
+        self.queue_timeout = float(queue_timeout)
+        self.proc: Optional[subprocess.Popen[str]] = None
+        self.tagged = False
+        self.slots = 1
+        self.slot_ctx = 0
+        self.slot_report: Dict[str, str] = {}  # the engine's startup `[slots] key=value ...` line (state bytes, expert residency)
+        self._start_mu = threading.RLock()  # engine (re)start and request registration
+        self._write_mu = threading.Lock()   # engine stdin
+        self._stat_mu = threading.Lock()
+        self._stat_replies: "queue.Queue[str]" = queue.Queue()
+        self._mu = threading.Lock()         # everything below
+        self._busy = 0
+        self._waiters: "deque[threading.Event]" = deque()
+        self._inflight: Dict[str, SlotLease] = {}
+        self._untagged_rid: Optional[str] = None
+        self._seq = 0
+        self.start()
+
+    def start(self) -> None:
+        with self._start_mu:
+            self.stop()
+            env = os.environ.copy()
+            if sys.platform.startswith("linux"):
+                # Expose pip-installed nvidia-cublas-cu12 / nvidia-cuda-runtime-cu12 libs if present
+                import site
+                extra_libs: List[str] = []
+                for sp in site.getsitepackages() + [site.getusersitepackages()]:
+                    nv = Path(sp) / "nvidia"
+                    if nv.is_dir():
+                        for lib_dir in nv.glob("*/lib"):
+                            if lib_dir.is_dir():
+                                extra_libs.append(str(lib_dir))
+                if extra_libs:
+                    cur_ld = env.get("LD_LIBRARY_PATH", "")
+                    env["LD_LIBRARY_PATH"] = ":".join(extra_libs + ([cur_ld] if cur_ld else []))
+            print(f"[serve] Starting engine: {' '.join(shlex.quote(c) for c in self.cmd)}", flush=True)
+            proc = subprocess.Popen(
+                self.cmd,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=sys.stderr,
+                text=True,
+                bufsize=1,
+                env=env,
+            )
+            assert proc.stdout is not None
+            while True:
+                line = proc.stdout.readline()
+                if not line:
+                    rc = proc.wait()
+                    raise RuntimeError(f"Engine exited before READY (rc={rc})")
+                s = line.strip()
+                if s == "READY" or s.startswith("READY "):
+                    info = dict(kv.split("=", 1) for kv in s.split()[1:] if "=" in kv)
+                    break
+                if s.startswith("[slots] "):
+                    self.slot_report = dict(kv.split("=", 1) for kv in s.split()[1:] if "=" in kv)
+                if s:
+                    print(f"[engine] {s}", flush=True)
+            self.tagged = "slots" in info
+            self.slots = max(1, int(info.get("slots", 1)))
+            self.slot_ctx = int(info.get("slot_ctx", 0))
+            self.proc = proc
+            threading.Thread(target=self._read_engine, args=(proc,), name="engine-reader", daemon=True).start()
+            print(f"[serve] Engine READY (weights resident in VRAM, {self.slots} slot(s)).", flush=True)
+
+    def stop(self) -> None:
+        with self._start_mu:
+            proc, self.proc = self.proc, None
+            if proc is not None and proc.poll() is None:
+                try:
+                    self._write(proc, "QUIT\n")
+                    proc.wait(timeout=5)
+                except Exception:
+                    proc.kill()
+
+    def _write(self, proc: "subprocess.Popen[str]", line: str) -> None:
+        assert proc.stdin is not None
+        with self._write_mu:
+            proc.stdin.write(line)
+            proc.stdin.flush()
+
+    def acquire(self, client_gone: Optional[Callable[[], bool]] = None) -> SlotLease:
+        """Take a slot, waiting in the queue when all are busy. Raises QueueFull, QueueTimeout or ClientGone."""
+        with self._mu:
+            if self._busy < self.slots and not self._waiters:
+                self._busy += 1
+                return SlotLease(self, client_gone)
+            if len(self._waiters) >= self.max_queue:
+                raise QueueFull(f"All {self.slots} slot(s) are busy and {len(self._waiters)} request(s) are already queued")
+            granted = threading.Event()
+            self._waiters.append(granted)
+        deadline = time.monotonic() + self.queue_timeout
+        while not granted.wait(CLIENT_POLL_SEC):
+            gone = client_gone is not None and client_gone()
+            if not gone and time.monotonic() < deadline:
+                continue
+            with self._mu:
+                if granted in self._waiters:  # else the slot was handed over just now
+                    self._waiters.remove(granted)
+                    if gone:
+                        raise ClientGone("client disconnected while queued")
+                    raise QueueTimeout(f"No slot became free within {self.queue_timeout:g}s")
+        return SlotLease(self, client_gone)
+
+    def _free_slot(self) -> None:
+        with self._mu:
+            if self._waiters:
+                self._waiters.popleft().set()  # the slot passes straight to the longest waiter
+            else:
+                self._busy -= 1
+
+    def slot_status(self) -> Dict[str, Any]:
+        with self._mu:
+            return {
+                "total": self.slots,
+                "busy": self._busy,
+                "free": self.slots - self._busy,
+                "queued": len(self._waiters),
+                "max_queue": self.max_queue,
+                "queue_timeout_sec": self.queue_timeout,
+                "slot_ctx": self.slot_ctx,
+            }
+
+    def engine_stat(self, timeout: float = 2.0) -> Dict[str, str]:
+        """The engine's own STAT counters (slot switches and their cost); {} for untagged engines."""
+        proc = self.proc
+        if not self.tagged or proc is None:
+            return {}
+        with self._stat_mu:
+            while not self._stat_replies.empty():
+                self._stat_replies.get_nowait()
+            try:
+                self._write(proc, "STAT\n")
+                reply = self._stat_replies.get(timeout=timeout)
+            except (OSError, ValueError, queue.Empty):
+                return {}
+        return dict(kv.split("=", 1) for kv in reply.split() if "=" in kv)
+
+    def _send_gen(self, lease: SlotLease, cmd: str, args: str) -> None:
+        with self._start_mu:
             if self.proc is None or self.proc.poll() is not None:
                 self.start()
-            assert self.proc is not None and self.proc.stdin is not None and self.proc.stdout is not None
-            try:
-                self.proc.stdin.write(req_line)
-                self.proc.stdin.flush()
-            except BrokenPipeError:
-                self.start()
-                assert self.proc is not None and self.proc.stdin is not None and self.proc.stdout is not None
-                self.proc.stdin.write(req_line)
-                self.proc.stdin.flush()
+            proc = self.proc
+            assert proc is not None
+            with self._mu:
+                self._seq += 1
+                rid = f"r{self._seq}"
+                lease.rid = rid
+                lease.proc = proc
+                self._inflight[rid] = lease
+                if not self.tagged:
+                    self._untagged_rid = rid
+            line = f"{cmd} {rid} {args}\n" if self.tagged else f"{cmd} {args}\n"
+        try:
+            self._write(proc, line)
+        except (OSError, ValueError):
+            pass  # engine died: its reader thread fails this request
 
-            finished = False
-            try:
-                while True:
-                    line = self.proc.stdout.readline()
-                    if not line:
-                        rc = self.proc.wait()
-                        self.proc = None
-                        finished = True
-                        raise RuntimeError(f"Engine process crashed mid-generation (rc={rc})")
-                    s = line.strip()
-                    if not s:
-                        continue
-                    if s.startswith("T "):
-                        ids = [int(x) for x in s[2:].split(",") if x]
-                        yield ("tokens", ids)
-                    elif s.startswith("DONE "):
-                        finished = True
-                        parts = s.split()
-                        stats = {
-                            "completion_tokens": int(parts[1]) if len(parts) > 1 else 0,
-                            "prefill_tps": float(parts[2]) if len(parts) > 2 else 0.0,
-                            "decode_tps": float(parts[3]) if len(parts) > 3 else 0.0,
-                            "avg_accept": float(parts[4]) if len(parts) > 4 else 1.0,
-                        }
-                        yield ("done", stats)
-                        return
-                    elif s.startswith("ERR "):
-                        finished = True
-                        raise ValueError(s[4:])
-            finally:
-                # If client cancelled/disconnected mid-stream (e.g. Esc in OpenCode or Stop in UI),
-                # drain remaining engine output until DONE/ERR before releasing lock so protocol never desyncs!
-                if not finished and self.proc is not None and self.proc.stdout is not None:
-                    while True:
-                        dline = self.proc.stdout.readline()
-                        if not dline:
-                            self.proc = None
-                            break
-                        ds = dline.strip()
-                        if ds.startswith("DONE ") or ds.startswith("ERR "):
-                            break
+    def _send_cancel(self, lease: SlotLease) -> None:
+        if not self.tagged or lease.proc is None:
+            return
+        try:
+            self._write(lease.proc, f"CANCEL {lease.rid}\n")
+        except (OSError, ValueError):
+            pass
+
+    def _read_engine(self, proc: "subprocess.Popen[str]") -> None:
+        assert proc.stdout is not None
+        tagged = self.tagged
+        for line in proc.stdout:
+            kind, _, rest = line.strip().partition(" ")
+            if kind == "STAT":
+                self._stat_replies.put(rest)
+                continue
+            if kind not in ("T", "DONE", "ERR"):
+                continue
+            if tagged:
+                rid, _, rest = rest.partition(" ")
+            else:
+                rid = self._untagged_rid or ""
+            with self._mu:
+                lease = self._inflight.get(rid) if kind == "T" else self._inflight.pop(rid, None)
+            if lease is None:
+                if kind == "ERR":
+                    print(f"[engine] {line.strip()}", flush=True)
+                continue
+            if kind == "T":
+                lease.events.put(("tokens", [int(x) for x in rest.split(",") if x]))
+                continue
+            if kind == "DONE":
+                parts = rest.split()
+                lease.events.put(("done", {
+                    "completion_tokens": int(parts[0]) if len(parts) > 0 else 0,
+                    "prefill_tps": float(parts[1]) if len(parts) > 1 else 0.0,
+                    "decode_tps": float(parts[2]) if len(parts) > 2 else 0.0,
+                    "avg_accept": float(parts[3]) if len(parts) > 3 else 1.0,
+                    "status": parts[4] if len(parts) > 4 else "ok",
+                }))
+            else:
+                lease.events.put(("err", rest))
+            self._free_slot()
+        rc = proc.wait()
+        with self._mu:
+            dead = [rid for rid, lease in self._inflight.items() if lease.proc is proc]
+            leases = [self._inflight.pop(rid) for rid in dead]
+        for lease in leases:
+            lease.events.put(("crash", rc))
+            self._free_slot()
 
 
 class ServerContext:
@@ -762,6 +1093,7 @@ class ServerContext:
             "track": self.track,
             "max_seq": self.max_seq,
             "mode": getattr(self.worker, "default_mode", "hybrid"),
+            "slots": self.worker.slot_status(),
             "sampling_enabled": bool(getattr(self.worker, "sampling_enabled", False)),
             "default_temp": self.default_temp,
             "default_top_p": self.default_top_p,
@@ -1179,13 +1511,15 @@ def make_handler(ctx: ServerContext):
             self._send_json(401, {"error": {"message": "Unauthorized — include Authorization: Bearer <token>", "type": "authentication_error"}})
             return False
 
-        def _send_json(self, code: int, payload: Dict[str, Any]) -> None:
+        def _send_json(self, code: int, payload: Dict[str, Any], headers: Optional[Dict[str, str]] = None) -> None:
             raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
             try:
                 self.send_response(code)
                 self._send_cors()
                 self.send_header("Content-Type", "application/json; charset=utf-8")
                 self.send_header("Content-Length", str(len(raw)))
+                for hk, hv in (headers or {}).items():
+                    self.send_header(hk, hv)
                 self.end_headers()
                 self.wfile.write(raw)
             except (BrokenPipeError, ConnectionResetError):
@@ -1236,8 +1570,14 @@ def make_handler(ctx: ServerContext):
                     "mode": getattr(ctx.worker, "default_mode", "hybrid"),
                     "sampling_enabled": bool(getattr(ctx.worker, "sampling_enabled", False)),
                     "features": ["search"],
+                    "slots": ctx.worker.slot_status(),
                     "pid": os.getpid(),
                 })
+                return
+            if path in ("/slots", "/v1/slots"):
+                if not self._check_auth():
+                    return
+                self._send_json(200, {**ctx.worker.slot_status(), "engine": ctx.worker.engine_stat(), "vram": ctx.worker.slot_report})
                 return
             if path in ("/v1/telemetry", "/telemetry", "/metrics.json"):
                 if not self._check_auth():
@@ -1268,7 +1608,44 @@ def make_handler(ctx: ServerContext):
                 return
             self._send_json(404, {"error": {"message": f"Not found: {path}", "type": "invalid_request_error"}})
 
+        def _client_gone(self) -> bool:
+            """True once the client closed its side of the connection (polled while a request waits or generates)."""
+            try:
+                readable, _, _ = select.select([self.connection], [], [], 0)
+                return bool(readable) and self.connection.recv(1, socket.MSG_PEEK) == b""
+            except (OSError, ValueError):
+                return True
+
+        def _admit(self, api: str = "openai") -> bool:
+            """Take an engine slot for this request (waiting in the queue), or answer 429 / 503 and return False."""
+            try:
+                self._lease = ctx.worker.acquire(self._client_gone)
+                return True
+            except ClientGone:
+                self.close_connection = True
+                return False
+            except QueueFull as e:
+                code, oa_type, an_type, err_code, msg = 429, "rate_limit_error", "rate_limit_error", "queue_full", str(e)
+            except QueueTimeout as e:
+                code, oa_type, an_type, err_code, msg = 503, "server_error", "overloaded_error", "queue_timeout", str(e)
+            if api == "anthropic":
+                payload: Dict[str, Any] = {"type": "error", "error": {"type": an_type, "message": msg}}
+            else:
+                payload = {"error": {"message": msg, "type": oa_type, "param": None, "code": err_code}}
+            self._send_json(code, payload, headers={"Retry-After": "5"})
+            return False
+
         def do_POST(self) -> None:
+            self._lease: Optional[SlotLease] = None
+            try:
+                self._route_post()
+            finally:
+                if self._lease is not None:
+                    self._lease.release()  # cancels in the engine if the request ended early
+                    if self._client_gone():
+                        self.close_connection = True  # nothing more to read from a client that hung up
+
+        def _route_post(self) -> None:
             path = self.path.split("?", 1)[0]
             if path in ("/v1/search", "/search"):
                 self._handle_search()
@@ -1309,6 +1686,13 @@ def make_handler(ctx: ServerContext):
 
             model_name = body.get("model") or ctx.model_id
             tools = body.get("tools")
+            try:
+                resp_fmt = parse_response_format(body.get("response_format"))
+            except ValueError as e:
+                self._send_json(400, {"error": {"message": str(e), "type": "invalid_request_error", "param": "response_format"}})
+                return
+            if resp_fmt is not None:
+                messages = add_json_instruction(messages, resp_fmt)
             stream = bool(body.get("stream", False))
             include_usage = bool((body.get("stream_options") or {}).get("include_usage", False))
             max_tokens = body.get("max_completion_tokens") or body.get("max_tokens") or ctx.default_max_tokens
@@ -1347,12 +1731,15 @@ def make_handler(ctx: ServerContext):
             max_tokens = min(max_tokens, max(1, ctx.max_seq - prompt_tok_count - 16))
             sampling = ctx.extract_sampling(body, starts_in_think=starts_in_think)
             req_mode = ctx.extract_mode(body)
+            if not self._admit():
+                return
             if stream:
                 self._handle_stream(
                     req_id, created, model_name, prompt_ids, prompt_tok_count,
                     max_tokens, starts_in_think, tools, stop_strings, include_usage,
                     sampling=sampling,
                     req_mode=req_mode,
+                    resp_fmt=resp_fmt,
                 )
             else:
                 self._handle_non_stream(
@@ -1360,6 +1747,7 @@ def make_handler(ctx: ServerContext):
                     max_tokens, starts_in_think, tools, stop_strings,
                     sampling=sampling,
                     req_mode=req_mode,
+                    resp_fmt=resp_fmt,
                 )
 
         def _handle_search(self) -> None:
@@ -1537,6 +1925,8 @@ def make_handler(ctx: ServerContext):
 
             s_temp, s_top_p, s_top_k, s_seed = ctx.extract_sampling(body, starts_in_think=starts_in_think)
             req_mode = ctx.extract_mode(body)
+            if not self._admit("anthropic"):
+                return
 
             if not stream:
                 in_think = starts_in_think
@@ -1552,7 +1942,7 @@ def make_handler(ctx: ServerContext):
                 ctx.begin_request()
                 try:
                     try:
-                        for ev_type, payload in ctx.worker.stream_tokens(
+                        for ev_type, payload in self._lease.stream_tokens(
                             prompt_ids, max_tokens, ctx.stop_ids,
                             mode=req_mode, temperature=s_temp, top_p=s_top_p, top_k=s_top_k, seed=s_seed,
                         ):
@@ -1689,12 +2079,14 @@ def make_handler(ctx: ServerContext):
 
             ctx.begin_request()
             try:
-                for ev_type, payload in ctx.worker.stream_tokens(
+                for ev_type, payload in self._lease.stream_tokens(
                     prompt_ids, max_tokens, ctx.stop_ids,
                     mode=req_mode, temperature=s_temp, top_p=s_top_p, top_k=s_top_k, seed=s_seed,
                 ):
                     if ev_type == "done":
                         stats = payload; break
+                    if not alive:
+                        break
                     for tid in payload:
                         if tid in ctx.stop_ids:
                             hit_eos = True; continue
@@ -1848,6 +2240,8 @@ def make_handler(ctx: ServerContext):
 
             s_temp, s_top_p, s_top_k, s_seed = ctx.extract_sampling(body, starts_in_think=starts_in_think)
             req_mode = ctx.extract_mode(body)
+            if not self._admit():
+                return
 
             if not stream:
                 in_think = starts_in_think; in_tool = False
@@ -1857,7 +2251,7 @@ def make_handler(ctx: ServerContext):
                 ctx.begin_request()
                 try:
                     try:
-                        for ev_type, payload in ctx.worker.stream_tokens(
+                        for ev_type, payload in self._lease.stream_tokens(
                             prompt_ids, max_tokens, ctx.stop_ids,
                             mode=req_mode, temperature=s_temp, top_p=s_top_p, top_k=s_top_k, seed=s_seed,
                         ):
@@ -1963,12 +2357,14 @@ def make_handler(ctx: ServerContext):
 
             ctx.begin_request()
             try:
-                for ev_type, payload in ctx.worker.stream_tokens(
+                for ev_type, payload in self._lease.stream_tokens(
                     prompt_ids, max_tokens, ctx.stop_ids,
                     mode=req_mode, temperature=s_temp, top_p=s_top_p, top_k=s_top_k, seed=s_seed,
                 ):
                     if ev_type == "done":
                         stats = payload; break
+                    if not alive:
+                        break
                     for tid in payload:
                         if tid in ctx.stop_ids: continue
                         if in_tool:
@@ -2060,6 +2456,7 @@ def make_handler(ctx: ServerContext):
             include_usage: bool,
             sampling: Tuple[float, float, int, Optional[int]] = (0.0, 1.0, 0, None),
             req_mode: Optional[str] = None,
+            resp_fmt: Optional[Dict[str, Any]] = None,
         ) -> None:
             self.send_response(200)
             self._send_cors()
@@ -2091,9 +2488,15 @@ def make_handler(ctx: ServerContext):
             stats: Dict[str, Any] = {"completion_tokens": 0, "prefill_tps": 0.0, "decode_tps": 0.0, "avg_accept": 1.0}
             finish_reason = ""
 
+            # response_format: content is held back and sent once, as the extracted JSON, when generation ends
+            json_buf: Optional[List[str]] = [] if resp_fmt is not None else None
+
             def emit_delta(delta: Dict[str, Any]) -> None:
                 nonlocal client_alive
                 if not client_alive or not delta:
+                    return
+                if json_buf is not None and "content" in delta:
+                    json_buf.append(delta["content"])
                     return
                 client_alive = self._send_sse({
                     "id": req_id,
@@ -2106,15 +2509,17 @@ def make_handler(ctx: ServerContext):
             ctx.begin_request()
             try:
                 s_temp, s_top_p, s_top_k, s_seed = sampling
-                for ev_type, payload in ctx.worker.stream_tokens(
+                for ev_type, payload in self._lease.stream_tokens(
                     prompt_ids, max_tokens, ctx.stop_ids,
                     mode=req_mode, temperature=s_temp, top_p=s_top_p, top_k=s_top_k, seed=s_seed,
                 ):
                     if ev_type == "done":
                         stats = payload
                         break
+                    if not client_alive:
+                        break
                     if hit_stop_string:
-                        # Drain remaining engine tokens cleanly so pipe stays synced
+                        self._lease.cancel()  # nothing after the stop string is used; skip tokens until DONE
                         continue
                     batch_think: List[int] = []
                     batch_content: List[int] = []
@@ -2229,6 +2634,17 @@ def make_handler(ctx: ServerContext):
                     if rem:
                         emit_delta({"content": rem})
 
+                json_ok: Optional[bool] = None
+                if json_buf is not None:
+                    raw_json = "".join(json_buf)
+                    json_buf = None
+                    if raw_json:
+                        cleaned = extract_json_text(raw_json, resp_fmt["want"])
+                        json_ok = cleaned is not None
+                        emit_delta({"content": cleaned if cleaned is not None else raw_json})
+                    elif not tool_calls_out:
+                        json_ok = False
+
                 comp_tokens = stats.get("completion_tokens", 0)
                 if tool_calls_out:
                     finish_reason = "tool_calls"
@@ -2252,6 +2668,8 @@ def make_handler(ctx: ServerContext):
                             "completion_tokens": comp_tokens,
                         },
                     }
+                    if json_ok is not None:
+                        final_chunk["qwen4_response_format"] = {"type": resp_fmt["type"], "valid_json": json_ok}
                     if include_usage:
                         final_chunk["usage"] = {
                             "prompt_tokens": prompt_tok_count,
@@ -2290,6 +2708,7 @@ def make_handler(ctx: ServerContext):
             stop_strings: List[str],
             sampling: Tuple[float, float, int, Optional[int]] = (0.0, 1.0, 0, None),
             req_mode: Optional[str] = None,
+            resp_fmt: Optional[Dict[str, Any]] = None,
         ) -> None:
             in_think = starts_in_think
             in_tool = False
@@ -2305,7 +2724,7 @@ def make_handler(ctx: ServerContext):
             try:
                 try:
                     s_temp, s_top_p, s_top_k, s_seed = sampling
-                    for ev_type, payload in ctx.worker.stream_tokens(
+                    for ev_type, payload in self._lease.stream_tokens(
                         prompt_ids, max_tokens, ctx.stop_ids,
                         mode=req_mode, temperature=s_temp, top_p=s_top_p, top_k=s_top_k, seed=s_seed,
                     ):
@@ -2366,6 +2785,14 @@ def make_handler(ctx: ServerContext):
                     if parsed:
                         tool_calls.append(parsed)
 
+                # response_format: return only the JSON the model wrote; its raw text when there is none
+                json_ok: Optional[bool] = None
+                if resp_fmt is not None and (content_text or not tool_calls):
+                    cleaned = extract_json_text(content_text, resp_fmt["want"])
+                    json_ok = cleaned is not None
+                    if cleaned is not None:
+                        content_text = cleaned
+
                 comp_tokens = stats.get("completion_tokens", 0)
                 if tool_calls:
                     finish_reason = "tool_calls"
@@ -2408,7 +2835,11 @@ def make_handler(ctx: ServerContext):
                     "completion_tokens": comp_tokens,
                 },
             }
-            self._send_json(200, resp)
+            extra_headers: Optional[Dict[str, str]] = None
+            if json_ok is not None:
+                resp["qwen4_response_format"] = {"type": resp_fmt["type"], "valid_json": json_ok}
+                extra_headers = {"X-Qwen4-Response-Format": "json" if json_ok else "extraction-failed"}
+            self._send_json(200, resp, headers=extra_headers)
             sys.stderr.write(
                 f"[gen] sync prompt={prompt_tok_count} comp={comp_tokens} "
                 f"prefill={stats.get('prefill_tps', 0):.0f} tok/s decode={stats.get('decode_tps', 0):.1f} tok/s "
@@ -2444,7 +2875,13 @@ def main() -> None:
     ap.add_argument("--default-top-p", type=float, default=0.95, help="Default top_p when omitted by client (Qwen4 official: 0.95)")
     ap.add_argument("--default-top-k", type=int, default=20, help="Default top_k when omitted by client (Qwen4 official: 20)")
     ap.add_argument("--engine-cmd", default=None, help="Advanced: override exact engine command (must support --serve-stdin protocol)")
+    ap.add_argument("--slots", type=int, default=1, help="Requests generated at the same time on one GPU (CUDA IQ engine; default: 1). Each slot keeps its own context in VRAM")
+    ap.add_argument("--slot-ctx", type=int, default=None, help="Context window of each slot in tokens (default: --max-seq, or 32768 when --slots > 1)")
+    ap.add_argument("--max-queue", type=int, default=32, help="Requests that may wait for a free slot; further ones get HTTP 429 (default: 32)")
+    ap.add_argument("--queue-timeout", type=float, default=120.0, help="Seconds a request may wait for a free slot before HTTP 503 (default: 120)")
     args = ap.parse_args()
+    if args.slots < 1:
+        ap.error("--slots must be >= 1")
 
     # Resolve shared models_dir seamlessly (never misses ~/.qwen4_fast/models or ./models)
     if args.models_dir:
@@ -2491,6 +2928,8 @@ def main() -> None:
             max_seq=args.max_seq,
             kv_mode=args.kv,
             expert_profile=args.expert_profile,
+            slots=args.slots,
+            slot_ctx=args.slot_ctx,
         )
 
     eff_max_seq = 65536
@@ -2503,6 +2942,8 @@ def main() -> None:
     if eff_track == "auto":
         bd = backend_desc.lower()
         eff_track = "metal" if "metal" in bd else ("nvfp4" if "nvfp4" in bd else ("ud_iq4_xs" if "ud_iq4_xs" in bd else "iq3_xxs"))
+    if args.slots > 1 and not args.engine_cmd and eff_track in ("metal", "nvfp4"):
+        sys.exit(f"ERROR: --slots {args.slots} needs the CUDA IQ engine (tracks ud_iq4_xs / iq3_xxs); the {eff_track} engine serves one request at a time.")
 
     # Reserve the TCP port BEFORE loading 15-45 GiB weights into VRAM!
     class _ReuseHTTPServer(ThreadingHTTPServer):
@@ -2540,10 +2981,15 @@ def main() -> None:
         sampling_enabled = False
 
     try:
-        worker = EngineWorker(cmd, default_mode=args.mode, sampling_enabled=sampling_enabled)
+        worker = EngineWorker(
+            cmd, default_mode=args.mode, sampling_enabled=sampling_enabled,
+            max_queue=args.max_queue, queue_timeout=args.queue_timeout,
+        )
     except Exception:
         httpd.server_close()
         raise
+    if worker.slot_ctx > 0:
+        eff_max_seq = worker.slot_ctx  # the engine's own per-request context limit
 
     ctx = ServerContext(
         worker=worker,
@@ -2587,6 +3033,7 @@ def main() -> None:
         f"  Model ID : {args.model_id}\n"
         f"  Backend  : {backend_desc}\n"
         f"  Context  : {eff_max_seq:,} tok · Mode: {args.mode} · reasoning={args.reasoning_effort}\n"
+        f"  Slots    : {worker.slots} parallel · queue {worker.max_queue} · wait up to {worker.queue_timeout:g}s\n"
         f"  Sampling : {samp_desc}\n",
         flush=True,
     )
