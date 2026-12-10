@@ -166,6 +166,10 @@ jobs:
           print("All download_weights.py & serve.py helper unit tests passed.")
           PY
 
+      - name: Test tools/serve.py against the mock engine (slots, response_format)
+        run: |
+          python3 -m unittest discover -s tools/tests -p 'test_*.py'
+
   build-macos-metal:
     runs-on: macos-15
     steps:

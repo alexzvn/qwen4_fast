@@ -1,0 +1,204 @@
+"""`response_format` on /v1/chat/completions: the JSON extractor, the added instruction, stream and non-stream."""
+
+from __future__ import annotations
+
+import glob
+import json
+import unittest
+from typing import Any, Dict, List
+
+import harness
+from harness import Server, chat_body, emit, stream_text
+
+serve = harness.serve
+extract = serve.extract_json_text
+
+# Replies qwen4 gave to a json_object classify request (schema: {"data": {"id": str, "name": str}}).
+RECORDED = [
+    '```json\n{\n  "data": {\n    "id": "l1",\n    "name": "Hỏi giá / hỏi thông tin"\n  }\n}\n```',
+    '```json\n{\n  "data": { "id": "l4", "name": "Khiếu nại / hỗ trợ sau mua" }\n}\n```',
+    '```json\n{\n  "data": {\n    "id": "l4",\n    "name": "Khiếu nại / hỗ trợ sau mua"\n  }\n}\n```\n\n'
+    '**Lý do:** Khách gửi ID game (`9720817`) và yêu cầu "Check" — tức là đang ở bước {B3/B4} trong quy trình.',
+    '```json\n{\n  "data": { "id": "l1", "name": "Hỏi giá / hỏi thông tin" }\n}\n```\n\n'
+    "**Giải thích:** Người mua chỉ mới \"tham khảo\" dịch vụ/chính sách.",
+]
+CLASSIFY_SCHEMA = {
+    "type": "object",
+    "properties": {"data": {"type": "object", "properties": {"id": {"type": "string"}, "name": {"type": "string"}},
+                            "required": ["id", "name"]}},
+    "required": ["data"],
+}
+
+
+def is_classify_answer(text: str) -> bool:
+    data = json.loads(text).get("data")
+    return isinstance(data, dict) and isinstance(data.get("id"), str) and isinstance(data.get("name"), str)
+
+
+class Extractor(unittest.TestCase):
+    def test_recorded_fenced_replies_become_the_classify_object(self) -> None:
+        for reply in RECORDED:
+            cleaned = extract(reply, "object")
+            self.assertIsNotNone(cleaned, reply)
+            self.assertTrue(is_classify_answer(cleaned), cleaned)
+
+    def test_every_recorded_qeval_classify_output_with_an_object_parses(self) -> None:
+        files = sorted(glob.glob("/tmp/qeval/camp-q4*.json"))
+        if not files:
+            self.skipTest("/tmp/qeval/camp-q4*.json not present")
+        checked = 0
+        for path in files:
+            with open(path, encoding="utf-8") as f:
+                for item in json.load(f):
+                    content = item.get("content") or ""
+                    if item.get("kind") != "classify" or "{" not in content:
+                        continue
+                    cleaned = extract(content, "object")
+                    self.assertIsNotNone(cleaned, f"{path} {item.get('id')}: {content[:200]!r}")
+                    self.assertTrue(is_classify_answer(cleaned), f"{path} {item.get('id')}: {cleaned!r}")
+                    checked += 1
+        self.assertGreater(checked, 0)
+
+    def test_plain_json_is_returned_as_is(self) -> None:
+        self.assertEqual(extract('  {"a": 1}\n', "object"), '{"a": 1}')
+        self.assertEqual(extract("[1, 2]", "array"), "[1, 2]")
+        self.assertEqual(extract('"just a string"'), '"just a string"')
+
+    def test_first_balanced_value_wins_over_later_text(self) -> None:
+        self.assertEqual(extract('Here it is: {"a": {"b": [1, 2]}} and then {"c": 3}', "object"), '{"a": {"b": [1, 2]}}')
+        self.assertEqual(extract('```\n[{"a": 1}]\n```\ntrailing', "array"), '[{"a": 1}]')
+
+    def test_brackets_inside_strings_do_not_end_the_value(self) -> None:
+        text = '{"note": "use } and ] and \\" freely", "ok": true}'
+        self.assertEqual(extract("Result: " + text + " done", "object"), text)
+
+    def test_prose_braces_before_the_answer_are_skipped(self) -> None:
+        self.assertEqual(extract('Theo mẫu {id, name}: {"id": "l1"}', "object"), '{"id": "l1"}')
+        self.assertEqual(extract('[note] {"id": "l1"}', "object"), '{"id": "l1"}')
+
+    def test_no_json_or_cut_off_json_gives_none(self) -> None:
+        self.assertIsNone(extract("Tôi không chắc.", "object"))
+        self.assertIsNone(extract("", "object"))
+        self.assertIsNone(extract('```json\n{"data": {"id": "l1", "name": "Hỏi', "object"))
+        # A complete inner object of a cut-off answer is not the answer.
+        self.assertIsNone(extract('{"data": {"id": "l1", "name": "x"}, "more": [', "object"))
+
+    def test_wrong_root_kind_gives_none(self) -> None:
+        self.assertIsNone(extract("[1, 2, 3]", "object"))
+
+
+class RequestParsing(unittest.TestCase):
+    def test_text_and_absent_mean_no_json_mode(self) -> None:
+        self.assertIsNone(serve.parse_response_format(None))
+        self.assertIsNone(serve.parse_response_format({"type": "text"}))
+
+    def test_json_schema_keeps_name_schema_and_root_kind(self) -> None:
+        fmt = serve.parse_response_format({"type": "json_schema", "json_schema": {
+            "name": "labels", "strict": True, "schema": {"type": "array", "items": {"type": "string"}}}})
+        self.assertEqual((fmt["type"], fmt["want"], fmt["name"]), ("json_schema", "array", "labels"))
+        self.assertEqual(fmt["schema"]["items"], {"type": "string"})
+
+    def test_malformed_values_are_rejected(self) -> None:
+        for bad in ("json_object", {"type": "xml"}, {"type": "json_schema"}, {"type": "json_schema", "json_schema": {"schema": 3}}):
+            with self.assertRaises(ValueError):
+                serve.parse_response_format(bad)
+
+    def test_instruction_joins_an_existing_system_message_or_becomes_one(self) -> None:
+        fmt = serve.parse_response_format({"type": "json_object"})
+        original = [{"role": "system", "content": "Be brief."}, {"role": "user", "content": "hi"}]
+        out = serve.add_json_instruction(original, fmt)
+        self.assertTrue(out[0]["content"].startswith("Be brief.\n\nRespond with exactly one valid JSON object"))
+        self.assertEqual(original[0]["content"], "Be brief.")
+        self.assertEqual(len(out), 2)
+
+        out = serve.add_json_instruction([{"role": "user", "content": "hi"}], fmt)
+        self.assertEqual([m["role"] for m in out], ["system", "user"])
+
+
+class ChatWithResponseFormat(unittest.TestCase):
+    def setUp(self) -> None:
+        self.srv = Server(slots=2, step_ms=1)
+
+    def tearDown(self) -> None:
+        self.srv.close()
+
+    def post(self, reply: str, **extra: Any):
+        return self.srv.post("/v1/chat/completions", chat_body(emit(reply), **extra))
+
+    def test_json_object_returns_only_the_json(self) -> None:
+        status, headers, body = self.post(RECORDED[2], response_format={"type": "json_object"})
+        self.assertEqual(status, 200)
+        content = body["choices"][0]["message"]["content"]
+        self.assertEqual(json.loads(content), {"data": {"id": "l4", "name": "Khiếu nại / hỗ trợ sau mua"}})
+        self.assertEqual(body["qwen4_response_format"], {"type": "json_object", "valid_json": True})
+        self.assertEqual(headers["X-Qwen4-Response-Format"], "json")
+        self.assertIn("Respond with exactly one valid JSON object", self.srv.tok.prompts[-1])
+
+    def test_json_schema_puts_the_schema_in_the_prompt(self) -> None:
+        fmt = {"type": "json_schema", "json_schema": {"name": "classify", "strict": True, "schema": CLASSIFY_SCHEMA}}
+        _s, _h, body = self.post(RECORDED[0], response_format=fmt)
+        self.assertTrue(is_classify_answer(body["choices"][0]["message"]["content"]))
+        prompt = self.srv.tok.prompts[-1]
+        self.assertIn("JSON Schema `classify`", prompt)
+        self.assertIn(json.dumps(CLASSIFY_SCHEMA, ensure_ascii=False), prompt)
+
+    def test_reasoning_stays_out_of_the_json(self) -> None:
+        reply = "Khách hỏi giá nên là {l1}.</think>\n\n" + RECORDED[3]
+        _s, _h, body = self.post(reply, response_format={"type": "json_object"}, reasoning_effort="high")
+        msg = body["choices"][0]["message"]
+        self.assertEqual(msg["reasoning_content"], "Khách hỏi giá nên là {l1}.")
+        self.assertEqual(json.loads(msg["content"]), {"data": {"id": "l1", "name": "Hỏi giá / hỏi thông tin"}})
+
+    def test_stream_sends_reasoning_live_and_the_json_as_one_final_delta(self) -> None:
+        reply = "thinking it over " * 4 + "</think>\n\n" + RECORDED[2]
+        events = self.srv.sse("/v1/chat/completions", chat_body(
+            emit(reply), stream=True, reasoning_effort="high", response_format={"type": "json_object"}))
+        deltas: List[Dict[str, Any]] = [ev["choices"][0]["delta"] for _n, ev in events
+                                        if isinstance(ev, dict) and ev.get("choices")]
+        reasoning_at = [i for i, d in enumerate(deltas) if d.get("reasoning_content")]
+        content_at = [i for i, d in enumerate(deltas) if d.get("content")]
+        self.assertGreater(len(reasoning_at), 3)
+        self.assertEqual(len(content_at), 1)
+        self.assertGreater(content_at[0], reasoning_at[-1])
+        self.assertEqual(json.loads(deltas[content_at[0]]["content"]),
+                         {"data": {"id": "l4", "name": "Khiếu nại / hỗ trợ sau mua"}})
+        self.assertEqual(stream_text(events, "reasoning_content"), ("thinking it over " * 4))
+        final = events[-2][1]
+        self.assertEqual(final["choices"][0]["finish_reason"], "stop")
+        self.assertEqual(final["qwen4_response_format"], {"type": "json_object", "valid_json": True})
+
+    def test_reply_without_json_comes_back_unchanged_and_flagged(self) -> None:
+        raw = "Xin lỗi, tôi không phân loại được tin nhắn này."
+        _s, headers, body = self.post(raw, response_format={"type": "json_object"})
+        self.assertEqual(body["choices"][0]["message"]["content"], raw)
+        self.assertEqual(body["qwen4_response_format"], {"type": "json_object", "valid_json": False})
+        self.assertEqual(headers["X-Qwen4-Response-Format"], "extraction-failed")
+
+        events = self.srv.sse("/v1/chat/completions", chat_body(emit(raw), stream=True, response_format={"type": "json_object"}))
+        self.assertEqual(stream_text(events), raw)
+        self.assertEqual(events[-2][1]["qwen4_response_format"], {"type": "json_object", "valid_json": False})
+
+    def test_text_format_changes_nothing(self) -> None:
+        _s, headers, body = self.post(RECORDED[0], response_format={"type": "text"})
+        self.assertEqual(body["choices"][0]["message"]["content"], RECORDED[0])
+        self.assertNotIn("qwen4_response_format", body)
+        self.assertNotIn("X-Qwen4-Response-Format", headers)
+        self.assertNotIn("Respond with exactly one", self.srv.tok.prompts[-1])
+
+    def test_unknown_format_is_a_400_and_takes_no_slot(self) -> None:
+        status, _h, body = self.post("x", response_format={"type": "yaml"})
+        self.assertEqual(status, 400)
+        self.assertEqual(body["error"]["param"], "response_format")
+        self.assertEqual(self.srv.engine_log(), [])
+
+    def test_tool_call_reply_is_not_flagged_as_failed_json(self) -> None:
+        tool = {"type": "function", "function": {"name": "lookup", "parameters": {"type": "object", "properties": {"q": {"type": "string"}}}}}
+        reply = "<tool_call>\n<function=lookup>\n<parameter=q>\ngiá\n</parameter>\n</function>\n</tool_call>"
+        _s, headers, body = self.post(reply, tools=[tool], response_format={"type": "json_object"})
+        self.assertEqual(body["choices"][0]["finish_reason"], "tool_calls")
+        self.assertNotIn("qwen4_response_format", body)
+        self.assertNotIn("X-Qwen4-Response-Format", headers)
+
+
+if __name__ == "__main__":
+    unittest.main()
