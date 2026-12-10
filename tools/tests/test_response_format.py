@@ -64,52 +64,74 @@ class Extractor(unittest.TestCase):
         self.assertEqual(extract("[1, 2]", "array"), "[1, 2]")
         self.assertEqual(extract('"just a string"'), '"just a string"')
 
-    def test_first_balanced_value_wins_over_later_text(self) -> None:
-        self.assertEqual(extract('Here it is: {"a": {"b": [1, 2]}} and then {"c": 3}', "object"), '{"a": {"b": [1, 2]}}')
+    def test_fenced_answer_is_found_whatever_surrounds_the_fence(self) -> None:
         self.assertEqual(extract('```\n[{"a": 1}]\n```\ntrailing', "array"), '[{"a": 1}]')
+        self.assertEqual(extract('Theo mẫu {id, name}:\n```json\n{"id": "l1"}\n```\nXem thêm {B3} và [1].', "object"), '{"id": "l1"}')
+        self.assertEqual(extract('```json\r\n{"id": "l1"}\r\n```', "object"), '{"id": "l1"}')
+        self.assertEqual(extract('```json {"id": "l1"}```', "object"), '{"id": "l1"}')
+        # The closing fence was never written.
+        self.assertEqual(extract('```json\n{"id": "l1"}\n', "object"), '{"id": "l1"}')
 
-    def test_brackets_inside_strings_do_not_end_the_value(self) -> None:
+    def test_unfenced_answer_is_found_between_prose_without_brackets(self) -> None:
         text = '{"note": "use } and ] and \\" freely", "ok": true}'
         self.assertEqual(extract("Result: " + text + " done", "object"), text)
+        self.assertEqual(extract('Đây là kết quả:\n{"id": "l1"}\nHy vọng giúp ích!', "object"), '{"id": "l1"}')
+        self.assertEqual(extract("Các nhãn: [1, 2]. Hết", "array"), "[1, 2]")
+        self.assertEqual(extract('x {"a": 1} y'), '{"a": 1}')
 
-    def test_prose_braces_before_the_answer_are_skipped(self) -> None:
-        self.assertEqual(extract('Theo mẫu {id, name}: {"id": "l1"}', "object"), '{"id": "l1"}')
-        self.assertEqual(extract('[note] {"id": "l1"}', "object"), '{"id": "l1"}')
+    def test_value_inside_a_value_of_the_other_kind_gives_none(self) -> None:
+        self.assertIsNone(extract('[{"a": 1}]', "object"))
+        self.assertIsNone(extract('["x]", {"a": 1}]', "object"))
+        self.assertIsNone(extract('{"k": [1, 2]}', "array"))
+        self.assertIsNone(extract('{k: [1, 2]}', "array"))
+        # A prose bracket of the other kind before the answer cannot be told from an enclosing one.
+        self.assertIsNone(extract('Theo nguồn [1] và [2]: {"id": "l1"}', "object"))
 
-    def test_prose_brackets_that_never_close_or_close_late_do_not_hide_the_answer(self) -> None:
-        self.assertEqual(extract('Use {x like this. Answer: {"a": 1}', "object"), '{"a": 1}')
-        self.assertEqual(extract('Note [1 see below\n{"a": 1}', "object"), '{"a": 1}')
-        self.assertEqual(extract('Format {x: see below\n{"a": 1}\nend}', "object"), '{"a": 1}')
-        self.assertEqual(extract("{y " * 65 + '{"a": 1}', "object"), '{"a": 1}')
+    def test_broken_answer_never_yields_a_value_nested_in_it(self) -> None:
+        frag = '{"id": "l2", "name": "Muốn mua / chốt đơn"}'
+        for reply in (
+            # A stray quote, then a string holding a bracket.
+            '{"r": "a" b", "c": "}", "data": {"id": "l1", "name": "x"}}',
+            '{"r": "27" inch", "tags": ["x]", "y"], "data": {"id": "l1", "name": "x"}}',
+            '{"reason": "màn 27" ok", "note": "a}b", "data": ' + frag + "}",
+            # An outer object that is not JSON.
+            "{data: " + frag + "}",
+            "{'data': " + frag + "}",
+            '{\n  // classify\n  "data": ' + frag + "\n}",
+            '{ ... , "data": ' + frag + "}",
+            "```json\n{data: " + frag + "}\n```",
+            # A broken first fence, valid JSON after it.
+            '```json\n{"data": {"id": "l2", "name": "x"},}\n```\nVí dụ khác: {"id": "l9"}',
+            '```json\n{"data": {"id": "l2"},}\n```\n```json\n{"x": 1}\n```',
+            # Earlier shapes of the same mistake.
+            '{"items": [{"a": 1}, {"b": 2},]}',
+            '{"reply": "ok", "meta": {"k": 1}, "tags": ["a" "b"]}',
+            '{"reply": "Màn hình 27" rất đẹp", "data": {"id": "l1", "name": "x"}}',
+            '{"a": [1}  {"b": 2}',
+            '[\n  {"a": 1},\n  {"b": 2',
+            # Cut off.
+            '```json\n{"data": {"id": "l1", "name": "Hỏi',
+            '{"data": {"id": "l1", "name": "x"}, "more": [',
+        ):
+            self.assertIsNone(extract(reply, "object"), reply)
+        self.assertIsNone(extract("[\n  [1, 2],\n  [3, 4],\n]", "array"))
 
-    def test_broken_answer_does_not_yield_a_nested_fragment(self) -> None:
-        # A valid object inside an answer that does not parse is not the answer.
-        self.assertIsNone(extract('{"items": [{"a": 1}, {"b": 2},]}', "object"))
-        self.assertIsNone(extract('```json\n{"data": {"id": "l2", "name": "Muốn mua"},}\n```', "object"))
-        self.assertIsNone(extract('{"reply": "ok", "meta": {"k": 1}, "tags": ["a" "b"]}', "object"))
-        # A stray quote hides where the answer ends: nothing after its opening bracket is trusted.
-        self.assertIsNone(extract('{"reply": "Màn hình 27" rất đẹp", "data": {"id": "l1", "name": "x"}}', "object"))
-        self.assertIsNone(extract('```json\n{"reply": "size 5" ok", "meta": {"k": 1}}\n```', "object"))
-        self.assertIsNone(extract('{"a": [1}  {"b": 2}', "object"))
-        # Pretty-printed: the bracket and its first value are on different lines.
-        self.assertIsNone(extract('[\n  [1, 2],\n  [3, 4],\n]', "array"))
-        self.assertIsNone(extract('[\n  {"a": 1},\n  {"b": 2', "object"))
-
-    def test_broken_value_that_closes_is_skipped_for_the_next_one(self) -> None:
-        self.assertEqual(extract('{"a": 1,} then {"b": 2}', "object"), '{"b": 2}')
+    def test_more_than_one_candidate_gives_none(self) -> None:
+        # Nothing says which is the answer.
+        self.assertIsNone(extract('{"a": 1} {"b": 2}', "object"))
+        self.assertIsNone(extract('Template {name} -> {"a": 1}', "object"))
 
     def test_brackets_nested_past_the_parser_limit_give_none(self) -> None:
-        self.assertIsNone(extract("[" * 200000, "object"))
+        self.assertIsNone(extract("[" * 20000, "object"))
+        self.assertIsNone(extract("[" * 200000, "array"))
 
-    def test_no_json_or_cut_off_json_gives_none(self) -> None:
+    def test_no_json_gives_none(self) -> None:
         self.assertIsNone(extract("Tôi không chắc.", "object"))
         self.assertIsNone(extract("", "object"))
-        self.assertIsNone(extract('```json\n{"data": {"id": "l1", "name": "Hỏi', "object"))
-        # A complete inner object of a cut-off answer is not the answer.
-        self.assertIsNone(extract('{"data": {"id": "l1", "name": "x"}, "more": [', "object"))
 
     def test_wrong_root_kind_gives_none(self) -> None:
         self.assertIsNone(extract("[1, 2, 3]", "object"))
+        self.assertIsNone(extract('```json\n[{"a": 1}]\n```', "object"))
 
 
 class RequestParsing(unittest.TestCase):

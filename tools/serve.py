@@ -513,8 +513,7 @@ class IncrementalDecoder:
         return text
 
 
-_JSON_FENCE_RE = re.compile(r"```[A-Za-z0-9_-]*[ \t]*\r?\n(.*?)```", re.DOTALL)
-_JSON_START_RE = re.compile(r"[\[{]")
+_JSON_FENCE_OPEN_RE = re.compile(r"```[A-Za-z0-9_+-]*")
 _JSON_ONLY_RULE = "no code fences, no explanation, no text before or after the JSON"
 
 
@@ -570,77 +569,49 @@ def add_json_instruction(messages: List[Dict[str, Any]], resp_fmt: Dict[str, Any
     return out
 
 
-# A bracket that starts JSON rather than prose: `{` then a key or `}`; `[` then a value that a `,` or `]` follows.
-_JSON_OPENER_RE = re.compile(r'\{\s*["}]|\[\s*(?:[\[{"\]]|(?:-?\d[\d.eE+-]*|true|false|null)\s*[,\]])')
-# A JSON string (closed, or running to the end of the text) or one bracket.
-_JSON_SPAN_TOKEN_RE = re.compile(r'"(?:[^"\\]|\\.)*(?:"|\\?\Z)|[\[\]{}]', re.S)
-
-
-def _balanced_end(text: str, start: int) -> int:
-    """Index just past the bracket closing the one at `start` (kinds not matched, strings skipped), or -1 if none does."""
-    depth = 0
-    for m in _JSON_SPAN_TOKEN_RE.finditer(text, start):
-        ch = m.group()
-        if ch in "{[":
-            depth += 1
-        elif ch in "}]":
-            depth -= 1
-            if depth == 0:
-                return m.end()
-    return -1
-
-
-def _first_json_value(text: str, want: Optional[str]) -> Optional[str]:
-    """
-    Source text of the first top-level JSON object/array in `text` that parses (`want` restricts the kind).
-    Never a value nested in a broken one: a bracket that starts like JSON is taken up to its closing bracket,
-    and one without a closing bracket (cut off, or a stray `"` hid the end) ends the search.
-    Each stretch of text is scanned and parsed once, so the time is linear in the text.
-    """
-    pos = 0
-    while True:
-        m = _JSON_START_RE.search(text, pos)
-        if m is None:
-            return None
-        start = m.start()
-        if _JSON_OPENER_RE.match(text, start) is None:
-            pos = start + 1  # a prose bracket (`{x`, `[note]`, `:[`): the answer may start inside or after it
-            continue
-        end = _balanced_end(text, start)
-        if end < 0:
-            return None  # all that follows is nested in this unfinished value
-        span = text[start:end]
-        try:
-            json.loads(span)
-        except (ValueError, RecursionError):
-            pass  # broken, or nested deeper than the parser goes
-        else:
-            if want is None or (span[0] == "{") == (want == "object"):
-                return span
-        pos = end  # broken or of the other kind: what it holds is nested in it, not top-level
+def _json_of_kind(text: str, want: Optional[str]) -> Optional[str]:
+    """`text` when all of it is one JSON value of the wanted kind ("object", "array", None for any), else None."""
+    try:
+        val = json.loads(text)
+    except (ValueError, RecursionError):  # RecursionError: brackets nested deeper than the parser goes
+        return None
+    if want is None or isinstance(val, dict if want == "object" else list):
+        return text
+    return None
 
 
 def extract_json_text(text: str, want: Optional[str] = None) -> Optional[str]:
     """
     The JSON answer inside a model reply, as text `json.loads` accepts, or None when there is none.
     Qwen4 tends to wrap the answer in a ```json fence and (thinking on) to add prose after it.
-    `want` is "object", "array" or None (any JSON value when the whole reply is JSON).
+    `want` is "object", "array" or None (any JSON value).
+
+    One candidate is tried and it must parse whole, so a value nested in a broken answer is never returned:
+      1. the whole reply;
+      2. else, when the reply has a code fence, the body of its first fence (later fences and the text around
+         it are not looked at);
+      3. else the text from the first bracket of the reply (`{` or `[`) to the last closing bracket of that
+         kind. Nothing can enclose a value that starts at the first bracket, so an object inside an array of
+         the wrong kind (`[{"a": 1}]` when an object is wanted) is not returned either.
     """
     s = text.strip()
-    if not s:
+    whole = _json_of_kind(s, want)
+    if whole is not None:
+        return whole
+    fence = _JSON_FENCE_OPEN_RE.search(s)
+    if fence is not None:
+        close = s.find("```", fence.end())
+        return _json_of_kind(s[fence.end():close if close >= 0 else len(s)].strip(), want)
+    opens = [i for i in (s.find("{"), s.find("[")) if i >= 0]
+    if not opens:
         return None
-    try:
-        val = json.loads(s)
-    except (ValueError, RecursionError):
-        pass
-    else:
-        if want is None or isinstance(val, dict if want == "object" else list):
-            return s
-    for m in _JSON_FENCE_RE.finditer(s):
-        found = _first_json_value(m.group(1), want)
-        if found is not None:
-            return found
-    return _first_json_value(s, want)
+    start = min(opens)
+    if want is not None and (s[start] == "{") != (want == "object"):
+        return None
+    end = s.rfind("}" if s[start] == "{" else "]")
+    if end < start:
+        return None
+    return _json_of_kind(s[start:end + 1], want)
 
 
 CLIENT_POLL_SEC = 0.25
