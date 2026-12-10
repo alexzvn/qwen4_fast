@@ -325,6 +325,7 @@ struct GenSession {
     // Engine cursors while parked, and the parked VRAM region (-1 = state is live, or no state yet)
     int cur_pos = 0, df_ctx_len = 0;
     int park = -1;
+    std::vector<int32_t> pf_hits; // hybrid expert offload: this prefill's expert hit counts while another session runs
 
     // Wall-clock stats (include time spent parked while other slots ran)
     double t_begin = 0.0, t_dec0 = 0.0, pf_sec = 1e-9, dec_sec = 1e-9, avg_accept = 1.0;
@@ -636,6 +637,7 @@ struct Qwen4IQEngine {
     double slot_token_bytes = 0.0;
     GenSession* live_sess = nullptr;      // session whose state is in the live buffers
     uint64_t slot_switches = 0;
+    uint64_t slot_switches_mid_prefill = 0; // of those, the ones that parked a session between two prefill chunks
     double slot_switch_ms_sum = 0.0, slot_switch_ms_last = 0.0, slot_switch_ms_ema = 0.0;
     bool pool_on = false;
 
@@ -3020,7 +3022,11 @@ struct Qwen4IQEngine {
         GenSession* from = live_sess;
         live_sess = to;
         const bool to_parked = (to->park >= 0);
-        if (from != nullptr) { from->cur_pos = cur_pos; from->df_ctx_len = df_ctx_len; }
+        if (from != nullptr) {
+            from->cur_pos = cur_pos; from->df_ctx_len = df_ctx_len;
+            if (hybrid_offload && from->phase == GenSession::PREFILL)
+                from->pf_hits.assign(h_pf_prompt_hits, h_pf_prompt_hits + NUM_LAYERS * NUM_EXPERTS);
+        }
         int region = to->park;
         if (region < 0 && from != nullptr) {
             for (int r = 0; r < (int)parks.size() && region < 0; ++r) if (!parks[r].used) region = r;
@@ -3045,11 +3051,16 @@ struct Qwen4IQEngine {
             slot_switch_ms_sum += slot_switch_ms_last;
             slot_switch_ms_ema = (slot_switches == 0) ? slot_switch_ms_last : (0.8 * slot_switch_ms_ema + 0.2 * slot_switch_ms_last);
             slot_switches++;
+            if (from != nullptr && from->phase == GenSession::PREFILL) slot_switches_mid_prefill++;
             parks[region].used = (from != nullptr);
             if (from != nullptr) from->park = region;
             to->park = -1;
         }
-        if (to_parked) { cur_pos = to->cur_pos; df_ctx_len = to->df_ctx_len; }
+        if (to_parked) {
+            cur_pos = to->cur_pos; df_ctx_len = to->df_ctx_len;
+            if (hybrid_offload && to->phase == GenSession::PREFILL && !to->pf_hits.empty())
+                memcpy(h_pf_prompt_hits, to->pf_hits.data(), sizeof(h_pf_prompt_hits));
+        }
     }
 
     // Drop a finished or cancelled session: its region (or the live buffers) is free at once, no GPU work.
@@ -3871,8 +3882,9 @@ int main(int argc, char** argv) {
             iss >> cmd;
             if (cmd == "QUIT") { quit = true; return; }
             if (cmd == "STAT") {
-                printf("STAT slots=%d busy=%zu slot_ctx=%d switches=%llu switch_ms_avg=%.3f switch_ms_last=%.3f\n",
+                printf("STAT slots=%d busy=%zu slot_ctx=%d switches=%llu switches_mid_prefill=%llu switch_ms_avg=%.3f switch_ms_last=%.3f\n",
                        eng.n_slots, active.size(), eng.max_seq, (unsigned long long)eng.slot_switches,
+                       (unsigned long long)eng.slot_switches_mid_prefill,
                        eng.slot_switches ? eng.slot_switch_ms_sum / (double)eng.slot_switches : 0.0, eng.slot_switch_ms_last);
                 return;
             }
@@ -3898,13 +3910,18 @@ int main(int argc, char** argv) {
             }
             if (!ok) { printf("ERR %s bad_request\n", id.c_str()); return; }
             if (it != active.end()) { printf("ERR %s duplicate_id\n", id.c_str()); return; }
-            s->prompt_ids = parse_i64_csv(req_ids_str);
+            try { // std::stoll throws on a non-numeric id: that is this request's error, not the engine's
+                s->prompt_ids = parse_i64_csv(req_ids_str);
+                s->stop_ids = (req_stops_str == "-") ? stop_ids : parse_i64_csv(req_stops_str);
+            } catch (const std::exception&) {
+                printf("ERR %s bad_request\n", id.c_str());
+                return;
+            }
             if (s->prompt_ids.empty()) { printf("ERR %s empty_prompt\n", id.c_str()); return; }
             const int avail = eng.max_seq - (int)s->prompt_ids.size() - 16;
             if (avail < 1) { printf("ERR %s prompt_too_long %zu %d\n", id.c_str(), s->prompt_ids.size(), eng.max_seq); return; }
             if ((int)active.size() >= eng.n_slots) { printf("ERR %s busy\n", id.c_str()); return; }
             s->max_new = std::min(std::max(s->max_new, 1), avail);
-            s->stop_ids = (req_stops_str == "-") ? stop_ids : parse_i64_csv(req_stops_str);
             s->spec = (req_mode != "nospec" && eng.has_dflash);
             s->use_prompt_lookup = (req_mode == "hybrid");
             active.push_back(std::move(s));
