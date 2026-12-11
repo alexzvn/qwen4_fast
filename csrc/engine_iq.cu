@@ -3113,7 +3113,7 @@ struct Qwen4IQEngine {
             return;
         }
         printf("[cache] cache_ram_mib=%d ctx_checkpoints=%d checkpoint_mib=%.1f kv_chunk_mib=%.2f kv_bytes_per_token=%.0f chunk=%d\n",
-               ram_mib, max_ckpts, pcache.mem.slab_bytes / 1048576.0, pcache.kv_bytes / 1048576.0, slot_token_bytes, pf_chunk);
+               ram_mib, max_ckpts, pcache.ckpt_bytes / 1048576.0, pcache.kv_bytes / 1048576.0, slot_token_bytes, pf_chunk);
     }
 
     // The chunk at `pos` between the live buffers and a kv block.

@@ -18,24 +18,27 @@ namespace q4iq {
 // design keeps its parity rule and extends it to parallel slots, several checkpoints per conversation and a
 // host copy of the KV.
 //
-// What a sequence's state is (same split as the slot layout in engine_iq.cu):
+// What a sequence's state is (same split as the slot layout in engine_iq.cu). C is the prefill chunk
+// (pf_chunk), which the engine picks from the card's VRAM: 2048 tokens on a 24 GB card, 4096 on 10-15 GB.
 //   by position  QSA K/V, their scales and the indexer groups: 11,210 bytes per token with INT8 KV
 //              (20 x 512 KV + 20 x 32 scales + 10 x 128 / 4 groups + 10 x 4 / 4 group scales), so one
-//              256-token prefill chunk is 2.74 MiB, a 3k-token prompt 33 MiB and a 120k one 1.3 GiB.
+//              chunk of C = 2048 tokens is 21.9 MiB, a 30k-token prompt 307 MiB and a 120k one 1.27 GiB.
 //   recurrent  fixed size, cannot be rewound: 30 GDN states (60.00 MiB) + 30 GDN conv states (2.81 MiB) +
 //              PLE conv/prev (0.14 MiB) + QSA indexer tails + DFlash2 drafter KV ring (10.00 MiB)
 //              = about 73 MiB. One copy of it is a "checkpoint".
 //
 // Parity rule (from PR #8): a request may only continue from state that a cold run of the same prompt would
-// also have reached. A cold run reads the prompt in pf_chunk (256) token chunks starting at 0, and the bits it
+// also have reached. A cold run reads the prompt in chunks of C tokens starting at 0, and the bits it
 // writes depend on how the tokens are grouped into chunks. So the only reusable state is the state at a
-// boundary b = k * 256 that a prefill reached with full chunks, b strictly below the prompt length N:
+// boundary b = k * C that a prefill reached with full chunks, b strictly below the prompt length N:
 //   - the recurrent state saved at b, and
 //   - the by-position data of [0, b), written by those same full chunks.
 // Both depend only on tokens [0, b). A request whose prompt starts with the same b tokens restores them and
-// prefills from b: its chunks are then (b, 256), (b + 256, 256), ... exactly the chunks of the cold run, so every
+// prefills from b: its chunks are then (b, C), (b + C, C), ... exactly the chunks of the cold run, so every
 // later kernel sees the same inputs and greedy output is token-identical. What decode wrote (positions >= N,
-// the last partial chunk) is never reused, which is why a turn re-reads up to one chunk of its previous prompt.
+// the last partial chunk) is never reused, which is why a turn re-reads up to one chunk of its previous
+// prompt, and why a prefix shorter than one chunk is never cached: C is the cache's granularity. A smaller
+// pf_chunk would make it finer, but it changes the bits of every run, cached or not, and the prefill speed.
 //
 // The drafter ring is the one part that is not bit-equal to a cold run. A cold run commits drafter context
 // only for the last 2048 positions of its own prompt, the first of those chunks partially; a checkpoint holds
@@ -44,25 +47,27 @@ namespace q4iq {
 // this can change how many drafted tokens are accepted, not which tokens are replied. A prompt that misses
 // the cache ends prefill with the ring of a run without cache.
 //
-// Cache = a tree over full prompt chunks. A node at depth d stands for one token prefix of d * 256 tokens
-// (key: hash of its parent's key and its 256 tokens, verified against both) and holds
-//   kv    the by-position data of its chunk [(d - 1) * 256, d * 256), 2.74 MiB, always present, and
-//   ckpt  the recurrent state at d * 256, 73 MiB, on some nodes only.
+// Cache = a tree over full prompt chunks. A node at depth d stands for one token prefix of d * C tokens
+// (key: hash of its parent's key and its C tokens, verified against both) and holds
+//   kv    the by-position data of its chunk [(d - 1) * C, d * C), 21.9 MiB at C = 2048, always present, and
+//   ckpt  the recurrent state at d * C, 73 MiB, on some nodes only.
 // Conversations that share a prefix share its nodes, so a system prompt + tools prefix is stored once however
 // many users send it. Both kinds of block are written through during prefill, right after the chunk that
 // produced them (async copies to pinned memory on the engine stream), so nothing has to be saved when a slot
 // is reused and a cancelled request keeps the chunks it finished.
 //
 // Checkpoint placement, fixed: at the last boundary below N (the next turn of the same conversation resumes
-// there) and at the power-of-two boundaries 256, 512, 1024, 2048, ... (another conversation that shares only a
+// there) and at the power-of-two boundaries C, 2C, 4C, 8C, ... (another conversation that shares only a
 // prefix, or a turn whose earlier part was re-rendered, resumes at the deepest of them that is still inside
-// the common prefix, so it re-reads less than half of what it shares beyond the first chunk). A 3k-token
-// prompt gets 256, 512, 1024, 2048 and 2816: 5 x 73 = 365 MiB against 33 MiB of KV, and every further turn
-// adds one. At most --ctx-checkpoints (default 8) checkpoints are kept on one root-to-leaf path; past that the
-// shallowest one that is not a power-of-two boundary goes first (an older turn end), then the shallowest
-// power-of-two one (it saves the least re-reading). Tradeoff taken: checkpoints, not KV, fill the budget
-// (6 GiB holds about 80), and a prompt that diverges between two power-of-two boundaries re-reads up to half
-// of the shared prefix. Denser placement would cut that re-read and hold fewer conversations.
+// the common prefix, so it re-reads less than half of what it shares beyond the first chunk). At C = 2048 a
+// 3k-token prompt gets one checkpoint, at 2048 (73 MiB beside 22 MiB of KV); a 30k one gets 2048, 4096,
+// 8192, 16384 and 28672 (365 MiB beside 307 MiB of KV); a 120k one seven (511 MiB beside 1.27 GiB). A later
+// turn adds one when it crosses a chunk boundary. At most --ctx-checkpoints (default 8) checkpoints are kept
+// on one root-to-leaf path; past that the shallowest one that is not a power-of-two boundary goes first (an
+// older turn end), then the shallowest power-of-two one (it saves the least re-reading). Tradeoff taken: few
+// checkpoints per prompt, so 6 GiB holds about 60 short conversations or three 120k ones, and a prompt that
+// diverges between two power-of-two boundaries re-reads up to half of the shared prefix. Denser placement
+// would cut that re-read and hold fewer conversations.
 //
 // Lookup, by token ids, when a request starts:
 //   1. Tree. Walk the prompt's chunks from the root; the request resumes at the deepest node with a checkpoint
@@ -73,8 +78,9 @@ namespace q4iq {
 //      between there and b are copied from the nodes' kv blocks. Without such a slot all of [0, b) is copied
 //      into a free one, or into the place of the least recently used idle slot.
 //
-// Memory: pinned slabs of one checkpoint each, pinned on first use up to the budget; a slab holds one
-// checkpoint or 26 kv blocks. A slab that cannot be pinned lowers the budget to what is pinned (logged). When
+// Memory: pinned slabs, pinned on first use up to the budget; a slab holds one checkpoint or as many kv
+// blocks as fit in that size (3 at C = 2048 with INT8 KV; where a kv block is the bigger of the two, a slab
+// is one kv block). A slab that cannot be pinned lowers the budget to what is pinned (logged). When
 // the budget is spent, the least recently used of these goes, in this order:
 //   1. a checkpoint at an earlier turn end that has a deeper node below it (only a prompt that rewrites
 //      history needs it, and it then resumes at a power-of-two boundary instead),
@@ -106,7 +112,8 @@ struct KvPart {
     size_t at(int pos) const { return (size_t)pos * token_bytes + (size_t)(pos / 4) * group_bytes; }
 };
 
-// Pinned host slabs of one checkpoint each, pinned on first use while the budget allows and reused afterwards.
+// Pinned host slabs of one size (see PromptCache::init), pinned on first use while the budget allows and reused
+// afterwards.
 // All copies in and out of a slab go through the engine stream, so a slab that is given back and taken again
 // needs no synchronisation.
 struct PinnedSlabs {
@@ -158,8 +165,9 @@ struct PromptCache {
     bool enabled = false;
     int chunk = 256;   // prefill chunk: every cached boundary is a multiple of it
     int max_ckpts = 8; // --ctx-checkpoints
-    std::vector<CkptPart> parts;  // checkpoint layout; mem.slab_bytes is its size
+    std::vector<CkptPart> parts;  // checkpoint layout
     std::vector<KvPart> kv_parts; // kv block layout
+    size_t ckpt_bytes = 0;        // one checkpoint
     size_t kv_bytes = 0;          // one kv block
     int kv_per_slab = 0;
     PinnedSlabs mem;
@@ -189,8 +197,8 @@ struct PromptCache {
     static bool is_pow2(int x) { return x > 0 && (x & (x - 1)) == 0; }
 
     void add_part(void* dev, size_t bytes) {
-        parts.push_back({static_cast<uint8_t*>(dev), bytes, mem.slab_bytes});
-        mem.slab_bytes += align64(bytes);
+        parts.push_back({static_cast<uint8_t*>(dev), bytes, ckpt_bytes});
+        ckpt_bytes += align64(bytes);
     }
 
     void add_kv_part(uint8_t* dev, size_t token_bytes, size_t group_bytes) {
@@ -199,8 +207,9 @@ struct PromptCache {
 
     size_t kv_part_bytes(const KvPart& p) const { return p.at(chunk); }
 
-    // Call after every add_part() / add_kv_part(). Stays disabled when the budget does not hold one checkpoint
-    // and one slab of kv blocks.
+    // Call after every add_part() / add_kv_part(). A slab is as large as a checkpoint, or as a kv block where
+    // that is larger (a large prefill chunk, BF16 KV). Stays disabled when the budget does not hold two slabs:
+    // one checkpoint and one slab of kv blocks.
     void init(size_t budget_bytes, int max_ckpts_, int chunk_) {
         chunk = chunk_;
         max_ckpts = max_ckpts_;
@@ -210,8 +219,9 @@ struct PromptCache {
             p.off = kv_bytes;
             kv_bytes += kv_part_bytes(p);
         }
+        mem.slab_bytes = std::max(ckpt_bytes, kv_bytes);
         kv_per_slab = (kv_bytes > 0) ? (int)(mem.slab_bytes / kv_bytes) : 0;
-        enabled = (max_ckpts > 0 && chunk % 4 == 0 && kv_per_slab > 0 && budget_bytes >= 2 * mem.slab_bytes);
+        enabled = (max_ckpts > 0 && chunk % 4 == 0 && ckpt_bytes > 0 && kv_per_slab > 0 && budget_bytes >= 2 * mem.slab_bytes);
     }
 
     // ---- placement ---------------------------------------------------------
@@ -235,7 +245,8 @@ struct PromptCache {
 
     // A prompt whose KV alone does not fit beside one checkpoint would only push everything else out.
     bool fits(int n_prompt) const {
-        return (size_t)(n_prompt / chunk) * kv_bytes + mem.slab_bytes <= mem.budget;
+        const size_t kv_slabs = ((size_t)(n_prompt / chunk) + (size_t)kv_per_slab - 1) / (size_t)kv_per_slab;
+        return (kv_slabs + 1) * mem.slab_bytes <= mem.budget;
     }
 
     // ---- tree --------------------------------------------------------------
