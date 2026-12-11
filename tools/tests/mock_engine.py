@@ -186,6 +186,7 @@ def main() -> int:
     if args.untagged:
         send("READY")
     else:
+        send(f"CUDA Graphs captured (mock, pf_chunk={args.prefill_chunk})!")
         send(f"[slots] slots={n_slots} slot_ctx={args.slot_ctx} kv=INT8 per_slot_state_mib=423.0 total_state_mib={423.0 * n_slots:.1f} "
              f"experts_resident=10240/10240 expert_offload=none vram_used_mib=21000 vram_total_mib=24576")
         if cache:

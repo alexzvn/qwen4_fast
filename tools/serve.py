@@ -767,6 +767,7 @@ class EngineWorker:
         self.ctx_checkpoints = 0
         self.slot_report: Dict[str, str] = {}  # the engine's startup `[slots] key=value ...` line (state bytes, expert residency)
         self.cache_report: Dict[str, str] = {}  # the engine's startup `[cache] key=value ...` line (checkpoint and KV sizes)
+        self.prefill_chunk = 0  # tokens per prefill step, from the engine's startup `... pf_chunk=N ...` line; 0 = not reported
         self._start_mu = threading.RLock()  # engine (re)start and request registration
         self._write_mu = threading.Lock()   # engine stdin
         self._stat_mu = threading.Lock()
@@ -822,6 +823,9 @@ class EngineWorker:
                     self.slot_report = dict(kv.split("=", 1) for kv in s.split()[1:] if "=" in kv)
                 if s.startswith("[cache] "):
                     self.cache_report = dict(kv.split("=", 1) for kv in s.split()[1:] if "=" in kv)
+                for word in s.split():
+                    if word.startswith("pf_chunk="):
+                        self.prefill_chunk = int(word[len("pf_chunk="):].rstrip(",)!"))
                 if s:
                     print(f"[engine] {s}", flush=True)
             self.tagged = "slots" in info

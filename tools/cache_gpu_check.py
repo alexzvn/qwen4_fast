@@ -10,8 +10,10 @@ cache must reproduce, its TTFT is the cold TTFT). With --baseline-engine (a buil
 Stages:
   b  parity at temperature 0, token for token against the reference: a miss, a full hit (every decode mode, and
      sampled with a seed), the next turns of a conversation, a turn whose earlier reply was rewritten, another
-     user with the same system prompt, a hit whose KV comes back from host RAM, and hits while other slots run.
-     Every request must also continue from the deepest checkpoint the engine keeps for its prompt
+     user with the same system prompt, a turn that ends 1984..2047 tokens past its checkpoint, a prompt sent
+     again after its first request was cancelled in the middle of prefill, a hit whose KV comes back from host
+     RAM, and hits while other slots run. Every request must also continue from the deepest checkpoint the
+     engine keeps for its prompt. Draft acceptance against the reference is reported, not judged
   c  TTFT of turn 1 against turns 2 and 3 at ~3k, ~30k and ~120k prompt tokens, and of a new user with the
      same system prompt; prompts beyond --slot-ctx run on a `--slots 1` engine with --long-ctx
   d  eviction under a small budget (--small-cache-ram): replies stay identical, the cache stays in its budget
@@ -30,6 +32,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
@@ -45,6 +48,10 @@ FOLLOW_UPS = [
     "Summarise this whole conversation in two sentences.",
 ]
 CHUNK_MARGIN = 32     # a first prompt ends at least this far into a prefill chunk (see sized_system)
+# A prompt that ends this many tokens past the checkpoint it continues from: a run without cache commits the
+# drafter context just before that boundary as one batch of 64 tokens or fewer, which takes another numeric
+# path than the full chunk a checkpoint holds. Tokens must not change; draft acceptance may.
+Q8_EDGE = (1984, 2047)
 CTX_HEADROOM = 2048   # room a conversation needs beyond its first prompt: two more turns and the replies
 LONG_PROMPT = 20000   # from this prompt size on, a hit must beat turn 1 by --min-speedup-long
 
@@ -63,7 +70,7 @@ def render_chat(tok: Any, system: str, turns: Sequence[Tuple[str, Optional[str]]
     return sgc.to_ids(tok.apply_chat_template(messages, tools=None, add_generation_prompt=True, tokenize=True, enable_thinking=False))
 
 
-def sized_system(tok: Any, seed: int, target_tokens: int, question: str, chunk: int) -> str:
+def sized_system(tok: Any, seed: int, target_tokens: int, question: str, chunk: int, at_most: Optional[int] = None) -> str:
     """
     A knowledge base that makes the first prompt about `target_tokens` long. The prompt also ends at least
     CHUNK_MARGIN tokens into a prefill chunk: the next turn renders the end of this prompt again (the reply
@@ -74,9 +81,28 @@ def sized_system(tok: Any, seed: int, target_tokens: int, question: str, chunk: 
 
     per_item = (length(60) - length(20)) / 40.0
     items = max(1, int((target_tokens - length(0)) / per_item))
-    while length(items) % chunk < CHUNK_MARGIN:
+    # `at_most`: the prompt also ends no further than this into its chunk
+    while not (min(CHUNK_MARGIN, chunk // 4) <= length(items) % chunk <= (chunk if at_most is None else at_most)):
         items += 1
     return sgc.knowledge_base(seed, items)
+
+
+def padded_turn(tok: Any, system: str, turns: Sequence[Tuple[str, Optional[str]]], question: str, lo: int, hi: int) -> Optional[List[int]]:
+    """The next turn of a chat, with notes after its question that make the prompt `lo`..`hi` tokens long."""
+    notes = sgc.knowledge_base(977, 600)
+
+    def prompt(cut: int) -> List[int]:
+        return render_chat(tok, system, list(turns) + [(f"{question}\n\nNotes:\n{notes[:cut]}", None)])
+
+    a, b = 0, len(notes)
+    while a < b:  # the shortest notes that reach `lo`
+        mid = (a + b) // 2
+        if len(prompt(mid)) < lo:
+            a = mid + 1
+        else:
+            b = mid
+    ids = prompt(a)
+    return ids if lo <= len(ids) <= hi else None
 
 
 # ----------------------------------------------------------------------------
@@ -195,13 +221,18 @@ def memory_sample(worker: "serve.EngineWorker") -> Dict[str, Optional[float]]:
 class Run:
     """The prompts of this check and the reference reply to each, by case name."""
 
-    def __init__(self, args: argparse.Namespace, tok: Any, stop_ids: List[int], chunk: int):
+    def __init__(self, args: argparse.Namespace, tok: Any, stop_ids: List[int], chunk: int = 0):
         self.args = args
         self.tok = tok
         self.stop_ids = stop_ids
         self.chunk = chunk
         self.cases: Dict[str, sgc.Case] = {}
         self.refs: Dict[str, Dict[str, Any]] = {}
+
+    @property
+    def prompt_tokens(self) -> int:
+        """Size of the parity and eviction prompts: --prompt-tokens, or what it takes to pass a chunk boundary."""
+        return max(self.args.prompt_tokens, self.chunk + self.chunk // 2)
 
     def add(self, name: str, prompt: List[int], max_new: int, mode: str = "hybrid", temperature: float = 0.0, seed: int = 0) -> sgc.Case:
         self.cases[name] = sgc.Case(name, prompt, max_new, mode, temperature, seed)
@@ -236,6 +267,7 @@ def judge(run: Run, model: CacheModel, case: sgc.Case, res: Dict[str, Any], expe
         kind=kind, prompt_tokens=len(case.prompt), cached_tokens=cached, expected_cached_tokens=expected,
         ttft_s=sgc.timing(res).get("ttft_s"), cold_ttft_s=sgc.timing(ref).get("ttft_s"),
         prefill_tps=engine.get("prefill_tps"), decode_tps=engine.get("decode_tps"), avg_accept=engine.get("avg_accept"),
+        cold_avg_accept=(ref.get("engine") or {}).get("avg_accept"),
     )
     if cached is None:
         row["cached_ok"] = False  # the engine reported no cached tokens at all
@@ -292,7 +324,7 @@ def reference_main(run: Run, worker: "serve.EngineWorker", stages: set, main_siz
     """Reference replies of everything that runs on the --slots engine."""
     args, tok = run.args, run.tok
     if "b" in stages:
-        system = sized_system(tok, 300, args.prompt_tokens, sgc.QUESTIONS[0], run.chunk)
+        system = sized_system(tok, 300, run.prompt_tokens, sgc.QUESTIONS[0], run.chunk)
         turns = run.reference_conversation(worker, "chat", system, [sgc.QUESTIONS[0]] + FOLLOW_UPS, args.parity_tokens)
         first = run.cases["chat/turn1"].prompt
         variants = [("nospec", "nospec", 0.0, 0), ("dflash2", "dflash2", 0.0, 0)]
@@ -310,17 +342,32 @@ def reference_main(run: Run, worker: "serve.EngineWorker", stages: set, main_siz
             run.reference(worker, "chat/turn2_rewritten")
         run.add("shared/turn1", render_chat(tok, system, [(sgc.QUESTIONS[1], None)]), args.parity_tokens)
         run.reference(worker, "shared/turn1")
-        for name, seed, size in [("other", 301, args.prompt_tokens), ("new", 320, args.prompt_tokens)] + \
+        for name, seed, size in [("other", 301, run.prompt_tokens), ("new", 320, run.prompt_tokens)] + \
                                 [(f"filler{i}", 310 + i, 1000) for i in range(worker.slots)]:
             question = sgc.QUESTIONS[seed % len(sgc.QUESTIONS)]
             run.add(f"{name}/turn1", render_chat(tok, sized_system(tok, seed, size, question, run.chunk), [(question, None)]), args.parity_tokens)
             run.reference(worker, f"{name}/turn1")
+        edge_q = sgc.QUESTIONS[2 % len(sgc.QUESTIONS)]
+        edge_system = sized_system(tok, 330, run.prompt_tokens, edge_q, run.chunk, at_most=1500)
+        edge_turns = run.reference_conversation(worker, "edge", edge_system, [edge_q], args.parity_tokens)
+        if edge_turns:
+            base = last_boundary(len(run.cases["edge/turn1"].prompt), run.chunk)
+            ids = padded_turn(tok, edge_system, edge_turns, FOLLOW_UPS[0], base + Q8_EDGE[0] + 8, base + Q8_EDGE[1] - 8)
+            if ids is not None:
+                run.add("edge/turn2", ids, args.parity_tokens)
+                run.reference(worker, "edge/turn2")
+        # A prompt of several chunks, to cancel in the middle of its prefill
+        size = max(run.prompt_tokens, 4 * run.chunk + run.chunk // 2)
+        if size + CTX_HEADROOM <= worker.slot_ctx:
+            question = sgc.QUESTIONS[3 % len(sgc.QUESTIONS)]
+            run.add("cancel/turn1", render_chat(tok, sized_system(tok, 340, size, question, run.chunk), [(question, None)]), args.parity_tokens)
+            run.reference(worker, "cancel/turn1")
     if "c" in stages:
         reference_ttft(run, worker, main_sizes, shared_for=main_sizes[:1])
     if "d" in stages:
         for i in range(args.evict_conversations):
             question = sgc.QUESTIONS[i % len(sgc.QUESTIONS)]
-            system = sized_system(tok, 500 + i, args.prompt_tokens, question, run.chunk)
+            system = sized_system(tok, 500 + i, run.prompt_tokens, question, run.chunk)
             run.reference_conversation(worker, f"evict{i}", system, [question, FOLLOW_UPS[0]], args.turn_tokens)
 
 
@@ -382,7 +429,44 @@ def compare_with_baseline(ours: Dict[str, Dict[str, Any]], baseline: Dict[str, D
 
 # ----------------------------------------------------------------------------
 # Stages on a caching engine
+def live_cache_status(worker: "serve.EngineWorker") -> Dict[str, Any]:
+    """The cache counters as they are now; `cache_status()` alone gives those of the last finished request."""
+    return worker.cache_status(worker.engine_stat(timeout=30.0))
+
+
 # ----------------------------------------------------------------------------
+
+def cancelled_then_reused(run: Run, worker: "serve.EngineWorker", model: CacheModel, name: str) -> Dict[str, Any]:
+    """
+    Cancel the request halfway to its cold TTFT, which is in the middle of its prefill, then send it again: the
+    reference tokens, continued from a chunk boundary that the cancelled request had read up to.
+    """
+    kind = "again after a cancel mid-prefill"
+    case, ref = run.cases.get(name), run.refs.get(name)
+    if case is None or ref is None:
+        return missing(name, kind)
+    after_s = 0.5 * (sgc.timing(ref).get("ttft_s") or 0.0)
+    cancelled: Dict[str, Any] = {}
+    lease = worker.acquire()
+    timer = threading.Timer(after_s, lease.cancel)
+    try:
+        timer.start()
+        for event, payload in lease.stream_tokens(case.prompt, case.max_new, run.stop_ids, mode=case.mode,
+                                                  temperature=0.0, top_p=1.0, top_k=0, seed=0):
+            if event == "done":
+                cancelled = dict(payload)
+    except Exception as e:  # a failed request is a finding, not a crash of the check
+        cancelled = {"error": f"{type(e).__name__}: {e}"}
+    finally:
+        timer.cancel()
+        lease.release()
+    row = judge(run, model, case, sgc.run_case(worker, case, run.stop_ids), last_boundary(len(case.prompt), run.chunk), kind, exact=False)
+    row["cancelled_request"] = {"after_s": round(after_s, 3), **cancelled}
+    # In the middle of prefill: the engine stopped it before its first token, and chunks it read were there for this request
+    row["cancel_mid_prefill"] = (cancelled.get("status") == "cancelled" and cancelled.get("completion_tokens") == 0
+                                 and (row.get("cached_tokens") or 0) > 0)
+    return row
+
 
 def stage_parity(run: Run, worker: "serve.EngineWorker", model: CacheModel) -> Dict[str, Any]:
     stage: Dict[str, Any] = {"cases": []}
@@ -400,13 +484,20 @@ def stage_parity(run: Run, worker: "serve.EngineWorker", model: CacheModel) -> D
     one("chat/turn2_rewritten", "earlier reply rewritten")
     one("shared/turn1", "same system prompt, another user")
     one("other/turn1", "miss")
+    one("edge/turn1", "miss")
+    one("edge/turn2", f"{Q8_EDGE[0]}..{Q8_EDGE[1]} past its checkpoint")
+    if "cancel/turn1" in run.cases:
+        rows.append(cancelled_then_reused(run, worker, model, "cancel/turn1"))
+        stage["cancel_mid_prefill"] = rows[-1].get("cancel_mid_prefill", False)
+    else:
+        stage["cancel_mid_prefill"] = None  # a prompt of four chunks does not fit --slot-ctx
 
     # Other prompts take every slot, so no slot holds the conversation's KV any more: its next request gets the
     # KV from host RAM. The engine counts a hit that found all its KV in a slot as a slot hit; this one must not be.
     rows.extend(cached_group(run, worker, model, [f"filler{i}/turn1" for i in range(worker.slots)], "miss, fills every slot"))
-    before = worker.cache_status()
+    before = live_cache_status(worker)
     one("chat/turn3", "KV restored from host RAM")
-    after = worker.cache_status()
+    after = live_cache_status(worker)
     if "hits" in before and "hits" in after:
         stage["ram_restore"] = {k: after[k] - before[k] for k in ("hits", "slot_hits")}
         stage["restored_from_ram"] = stage["ram_restore"] == {"hits": 1, "slot_hits": 0}
@@ -424,7 +515,12 @@ def stage_parity(run: Run, worker: "serve.EngineWorker", model: CacheModel) -> D
 
     stage["tokens_identical"] = bool(rows) and all(r.get("match") for r in rows)
     stage["resumed_where_expected"] = bool(rows) and all(r.get("cached_ok") for r in rows)
-    stage["pass"] = (stage["tokens_identical"] and stage["resumed_where_expected"]
+    # Report only: after a hit the drafter's context is not bit-equal to a cold run's, so it may draft differently
+    diffs = [abs(r["avg_accept"] - r["cold_avg_accept"]) for r in rows
+             if r.get("avg_accept") is not None and r.get("cold_avg_accept") is not None]
+    stage["draft_acceptance"] = {"requests": len(diffs), "differing": sum(d > 0 for d in diffs),
+                                 "max_abs_diff": round(max(diffs), 3) if diffs else None}
+    stage["pass"] = (stage["tokens_identical"] and stage["resumed_where_expected"] and stage["cancel_mid_prefill"] is not False
                      and stage["restored_from_ram"] is not False and stage["time_sliced"] is not False)
     return stage
 
@@ -475,7 +571,7 @@ def stage_eviction(run: Run, worker: "serve.EngineWorker", model: CacheModel) ->
     def one(name: str, kind: str) -> None:
         nonlocal status, peak
         rows.append(cached_request(run, worker, model, name, kind, exact=False))  # with evictions the model is an upper bound
-        status = worker.cache_status()
+        status = live_cache_status(worker)
         peak = max(peak, int(status.get("ram_bytes", 0)))
 
     n = run.args.evict_conversations
@@ -542,6 +638,8 @@ def summarize(report: Dict[str, Any]) -> List[str]:
                 f"cached {r.get('cached_tokens')}/{r.get('prompt_tokens')} (expected {r.get('expected_cached_tokens')}), TTFT {r.get('ttft_s')} s")
         if r.get("speedup_vs_turn1") is not None:
             line += f", {r['speedup_vs_turn1']}x turn 1 (needs {r.get('min_speedup_required')}x)"
+        if r.get("avg_accept") is not None and r.get("cold_avg_accept") is not None and r["avg_accept"] != r["cold_avg_accept"]:
+            line += f", accept {r['avg_accept']} (cold {r['cold_avg_accept']})"
         if r.get("error"):
             line += f", ERROR {r['error']}"
         return line
@@ -561,7 +659,11 @@ def summarize(report: Dict[str, Any]) -> List[str]:
     b = report.get("b_parity")
     if b:
         lines.append(f"[b] parity with --cache-ram 0: {mark(b['pass'])} (tokens identical={b['tokens_identical']}, "
-                     f"resumed where expected={b['resumed_where_expected']}, restored from RAM={b['restored_from_ram']}, time-sliced={b['time_sliced']})")
+                     f"resumed where expected={b['resumed_where_expected']}, restored from RAM={b['restored_from_ram']}, "
+                     f"time-sliced={b['time_sliced']}, cancel mid-prefill={b['cancel_mid_prefill']})")
+        acc = b["draft_acceptance"]
+        lines.append(f"    draft acceptance against --cache-ram 0 (report only): {acc['differing']} of {acc['requests']} requests differ, "
+                     f"largest difference {acc['max_abs_diff']}")
         lines.extend(request_line(r) for r in b["cases"])
     c = report.get("c_ttft")
     if c:
@@ -637,7 +739,7 @@ def main() -> int:
         (tok.convert_tokens_to_ids("<|im_end|>"), serve.STOP_TOKEN_IM_END),
         (tok.convert_tokens_to_ids("<|endoftext|>"), serve.STOP_TOKEN_EOS),
     )]
-    run = Run(args, tok, stop_ids, chunk=256)
+    run = Run(args, tok, stop_ids)
     warm_up = sgc.Case("warm-up", sgc.render(tok, None, sgc.SHORT_QUESTIONS[0]), 16)  # shorter than a chunk: leaves nothing cached
 
     report: Dict[str, Any] = {
@@ -657,6 +759,11 @@ def main() -> int:
             report.setdefault("engine_start_errors", {})[label] = f"{e} (see the engine's ERROR lines above)"
             return
         try:
+            if worker.prefill_chunk <= 0:
+                report.setdefault("engine_start_errors", {})[label] = "the engine did not print its prefill chunk (pf_chunk=N) at startup"
+                return
+            run.chunk = worker.prefill_chunk  # prompts are sized by it, and the cache keeps state on its multiples
+            report.setdefault("prefill_chunk", {})[label] = run.chunk
             sgc.run_case(worker, warm_up, stop_ids)
             body(worker)
         finally:
@@ -664,7 +771,6 @@ def main() -> int:
 
     def caching(body: Callable[["serve.EngineWorker", CacheModel], None]) -> Callable[["serve.EngineWorker"], None]:
         def start(worker: "serve.EngineWorker") -> None:
-            run.chunk = int(worker.cache_report.get("chunk", run.chunk))
             report.setdefault("cache_geometry", worker.cache_report)
             if worker.cache_ram <= 0:
                 report.setdefault("engine_start_errors", {})["cache"] = "the engine started without a prompt cache (see its [cache] line above)"
@@ -715,7 +821,7 @@ def main() -> int:
             report["b_parity"] = stage_parity(run, worker, model)
         stage_ttft(run, worker, model, main_sizes, ttft)
         memory["cached"]["end"] = memory_sample(worker)
-        memory["cached"]["status"] = worker.cache_status()
+        memory["cached"]["status"] = live_cache_status(worker)
 
     if "b" in stages or main_sizes:
         with_engine("cache", args.engine, args.slots, args.slot_ctx, args.cache_ram, caching(cached_main))
