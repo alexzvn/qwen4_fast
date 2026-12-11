@@ -4,9 +4,10 @@ GPU validation of parallel slots in `qwen4_fast_iq` (run on the target GPU; need
 
 Stages:
   a  `--slots 1` build vs a baseline build (binary from `main`): same tokens, same speed
-  b  every request served together with others (2 and 4 at once) returns the tokens it returns alone; each
-     group must show slot switches, and one pass switches after every step (--slot-quantum-steps 1) and
-     must park a session between two prefill chunks
+  b  every request served together with others (2 and 4 at once) returns the tokens it returns alone; every
+     group whose requests really ran at the same time must show slot switches, and one pass switches after
+     every step (--slot-quantum-steps 1) and must park a session between two prefill chunks.
+     `--stages b --concurrency 2` reruns just this at one level
   c  decode tok/s per request and in aggregate at 1 / 2 / 4 concurrent chat-like requests
   d  time to first token under load, and a long prefill not stalling a running stream
   e  VRAM report and expert residency (also for the extra --vram-ctx sizes)
@@ -296,11 +297,74 @@ def stage_a(args: argparse.Namespace, cases: List[Case], stop_ids: List[int], re
     return new
 
 
+def spans_overlap(spans: List[Tuple[float, float]]) -> bool:
+    """True when two of the (begin, end) spans share more than an instant."""
+    latest_end = float("-inf")
+    for begin, end in sorted(spans):
+        if begin < latest_end:
+            return True
+        latest_end = max(latest_end, end)
+    return False
+
+
+def group_record(cases: List[Case], results: List[Dict[str, Any]], t0: float, stagger: float, switches: int) -> Dict[str, Any]:
+    """What one parity group did, with times in seconds since the group started (t0, time.monotonic())."""
+    requests: List[Dict[str, Any]] = []
+    for res in results:
+        times = res["token_times"]
+        requests.append({
+            "name": res["name"], "prompt_tokens": res["prompt_tokens"], "completion_tokens": len(res["tokens"]),
+            "t_start": round(res["t_start"] - t0, 4),
+            "t_first_token": round(times[0][0] - t0, 4) if times else None,
+            "t_last_token": round(times[-1][0] - t0, 4) if times else None,
+            "t_end": round(res["t_end"] - t0, 4),
+            "error": res.get("error"),
+        })
+    return {
+        "stagger_s": stagger,
+        "cases": [c.name for c in cases],
+        "prompt_tokens": [len(c.prompt) for c in cases],
+        "requests": requests,
+        "wall_s": round(max(res["t_end"] for res in results) - t0, 4),
+        "group_slot_switches": switches,
+        # One request's first token arrived before another's last one: the engine had to alternate between them.
+        "concurrent": spans_overlap([(r["token_times"][0][0], r["token_times"][-1][0]) for r in results if r["token_times"]]),
+        # Weaker: one request was sent before another had finished.
+        "overlapped": spans_overlap([(r["t_start"], r["t_end"]) for r in results]),
+    }
+
+
+def interleaving_gate(records: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """
+    Whether the groups prove that sessions took turns on the GPU; identical tokens prove nothing otherwise.
+    A staggered group whose first request ends before the next one produces a token never needed a switch,
+    so it is counted apart instead of failing the check.
+    """
+    concurrent = [r for r in records if r["concurrent"]]
+    by_stagger: Dict[str, int] = {}
+    for r in records:
+        key = f"{r['stagger_s']:g}"
+        by_stagger[key] = by_stagger.get(key, 0) + (r["group_slot_switches"] > 0)
+    out: Dict[str, Any] = {
+        "groups": len(records),
+        "groups_concurrent": len(concurrent),
+        "groups_not_concurrent": len(records) - len(concurrent),
+        "groups_without_switch": sum(1 for r in concurrent if r["group_slot_switches"] == 0),
+        # Started together and alive at the same time, yet never switched.
+        "stagger0_overlapped_without_switch": sum(
+            1 for r in records if r["stagger_s"] == 0 and r["overlapped"] and r["group_slot_switches"] == 0),
+        "switched_groups_by_stagger": by_stagger,
+    }
+    out["interleaved"] = (out["groups_without_switch"] == 0 and out["stagger0_overlapped_without_switch"] == 0
+                          and bool(by_stagger) and all(n >= 1 for n in by_stagger.values()))
+    return out
+
+
 def parity_groups(worker: "serve.EngineWorker", usable: List[Case], solo: Dict[str, Dict[str, Any]], stop_ids: List[int],
                   n: int) -> Dict[str, Any]:
     """Serve every case together with n-1 others and compare its tokens with the ones it produced alone."""
     results: List[Dict[str, Any]] = []
-    group_switches: List[int] = []
+    records: List[Dict[str, Any]] = []
     mid0 = stat_totals(worker)[2]
     # Mixed groups so short and long prompts, and all decode modes, share the GPU; twice, started together
     # and then 0.3 s apart so one request's prefill overlaps the others' decode.
@@ -311,23 +375,24 @@ def parity_groups(worker: "serve.EngineWorker", usable: List[Case], solo: Dict[s
             while len(group) < n:
                 group.append(order[(g + len(group)) % len(order)])
             before = stat_totals(worker)[0]
+            t0 = time.monotonic()
             got = run_group(worker, group, stop_ids, stagger)
-            group_switches.append(stat_totals(worker)[0] - before)
+            switches = stat_totals(worker)[0] - before
+            records.append(group_record(group, got, t0, stagger, switches))
             for case, res in zip(group, got):
                 cmp = compare(solo[case.name], res)
-                cmp.update(stagger_s=stagger, group_slot_switches=group_switches[-1])
+                cmp.update(stagger_s=stagger, group_slot_switches=switches)
                 results.append(cmp)
     level = {
         "requests": len(results),
         "identical": all(c["match"] for c in results),
         "mismatches": [c for c in results if not c["match"]],
-        "groups": len(group_switches),
-        "slot_switches": sum(group_switches),
+        "slot_switches": sum(r["group_slot_switches"] for r in records),
         "switches_mid_prefill": stat_totals(worker)[2] - mid0,
-        # Identical tokens prove nothing unless the sessions really took turns on the GPU.
-        "groups_without_switch": sum(1 for s in group_switches if s == 0),
+        **interleaving_gate(records),
+        "group_detail": records,
     }
-    level["pass"] = level["identical"] and level["groups_without_switch"] == 0
+    level["pass"] = level["identical"] and level["interleaved"]
     return level
 
 
@@ -603,7 +668,9 @@ def summarize(report: Dict[str, Any]) -> List[str]:
                 continue
             parts.append(f"{n} at once: {lv['requests'] - len(lv['mismatches'])}/{lv['requests']} identical, "
                          f"{lv['slot_switches']} switches ({lv['switches_mid_prefill']} mid-prefill), "
-                         f"{lv['groups_without_switch']}/{lv['groups']} groups never switched"
+                         f"{lv['groups_without_switch']}/{lv['groups_concurrent']} concurrent groups never switched, "
+                         f"{lv['groups_not_concurrent']} of {lv['groups']} groups not concurrent, "
+                         f"switched groups per stagger {lv['switched_groups_by_stagger']}"
                          + (f" [{lv['error']}]" if lv.get("error") else ""))
         lines.append(f"[b] concurrent vs solo: {mark(b['pass'])}  " + "; ".join(parts))
     g = report.get("info_nospec_vs_hybrid_solo")
