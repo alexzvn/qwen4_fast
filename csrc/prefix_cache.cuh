@@ -81,254 +81,104 @@ namespace q4iq {
 // reset_state() at position 0, and the protocol lines are unchanged.
 // ============================================================================
 
-// ============================================================================
-// Hybrid Prefix Cache for Qwen4-35B-A3B (30x GDN + PLE + 10x QSA tail + DF2)
-//
-// Checkpoints are strictly 64-token aligned (pos % 64 == 0), matching both
-// ElasticKV's KV_PAGE_TOKENS=64 and QSA's compress_ratio=4. Therefore all QSA
-// KV pages and compressed indexer groups for tokens [0..pos-1] remain valid
-// in-place in VRAM/ElasticKV without needing any KV-cache copy!
-//
-// Host RAM footprint per slot (~73 MiB pinned):
-//   - 30 x GDN recurrent states : 30 * 32 * 128 * 128 * 4B = 60.00 MiB
-//   - 30 x GDN conv1d states    : 30 * 3 * 8192 * 4B       =  2.81 MiB
-//   - PLE conv + prev tokens    : 9 * 8192 * 2B + 16B      =  0.14 MiB
-//   - 10 x QSA indexer tail     : 10 * 3 * 128 * 2B        =  0.01 MiB
-//   - 5 x DFlash2 KV ring (2048): 5 * 2 * 2048 * 256 * 2B  = 10.00 MiB
-// ============================================================================
-struct HybridPrefixCache {
-    static constexpr size_t GDN_STATE_BYTES = 32ULL * 128 * 128 * sizeof(float);       // 2 MiB
-    static constexpr size_t GDN_CONV_BYTES  = 3ULL * GDN_QKV_DIM * sizeof(float);      // 96 KiB
-    static constexpr size_t PLE_CONV_BYTES  = 9ULL * HC_DIM * sizeof(__nv_bfloat16);   // 144 KiB
-    static constexpr size_t PLE_PREV_BYTES  = 2ULL * sizeof(int64_t);                  // 16 B
-    static constexpr size_t IDX_TAIL_BYTES  = 3ULL * 128 * sizeof(__nv_bfloat16);      // 768 B
-    static constexpr size_t DF_KV_BYTES     = (size_t)DF_SLIDING_WIN * 2 * 128 * sizeof(__nv_bfloat16); // 1 MiB
+// One device buffer of the recurrent state and its place in a checkpoint blob.
+struct CkptPart {
+    uint8_t* dev;
+    size_t bytes;
+    size_t off;
+};
 
-    struct Slot {
-        int pos = 0; // token count captured (always > 0 and pos % 64 == 0 when valid)
-        uint64_t stamp = 0;
-        std::vector<int64_t> prefix_ids;
-        uint8_t* h_blob = nullptr;
-        size_t blob_bytes = 0;
-        bool has_df = false;
+// The recurrent state at prompt position `pos`, held in one pinned slab.
+struct SlotCkpt {
+    int pos = 0;
+    uint8_t* blob = nullptr;
+};
 
-        // Offsets inside h_blob
-        size_t off_gdn_state = 0;
-        size_t off_gdn_conv  = 0;
-        size_t off_ple_conv  = 0;
-        size_t off_ple_prev  = 0;
-        size_t off_idx_tail  = 0;
-        size_t off_df_k      = 0;
-        size_t off_df_v      = 0;
-    };
+// Pinned host slabs of one checkpoint each, pinned on first use while the budget allows and reused afterwards.
+// All copies in and out of a slab go through the engine stream, so a slab that is given back and taken again
+// needs no synchronisation.
+struct PinnedSlabs {
+    size_t slab_bytes = 0;
+    size_t budget = 0;
+    std::vector<uint8_t*> slabs;
+    std::vector<uint8_t*> free_slabs;
 
-    std::vector<Slot> slots;
-    std::vector<int64_t> live_tokens; // Exact tokens currently reflected in QSA KV [0..live_tokens.size()-1]
-    uint64_t clock_tick = 0;
-    uint64_t hits = 0;
-    uint64_t misses = 0;
-    uint64_t saved_tokens_total = 0;
+    size_t pinned_bytes() const { return slabs.size() * slab_bytes; }
+    size_t used_bytes() const { return (slabs.size() - free_slabs.size()) * slab_bytes; }
+
+    // nullptr once the budget is spent. Host RAM that cannot be pinned lowers the budget to what is pinned.
+    uint8_t* take() {
+        if (!free_slabs.empty()) {
+            uint8_t* p = free_slabs.back();
+            free_slabs.pop_back();
+            return p;
+        }
+        if (pinned_bytes() + slab_bytes > budget) return nullptr;
+        void* p = nullptr;
+        if (cudaHostAlloc(&p, slab_bytes, cudaHostAllocDefault) != cudaSuccess) {
+            cudaGetLastError();
+            budget = pinned_bytes();
+            fprintf(stderr, "[cache] WARNING: could not pin %.1f MiB more host RAM; --cache-ram lowered to %.0f MiB\n",
+                    slab_bytes / 1048576.0, budget / 1048576.0);
+            return nullptr;
+        }
+        slabs.push_back(static_cast<uint8_t*>(p));
+        return slabs.back();
+    }
+
+    void give(uint8_t* p) { free_slabs.push_back(p); }
+};
+
+struct PromptCache {
     bool enabled = false;
+    int chunk = 256;   // prefill chunk: every cached boundary is a multiple of it
+    int max_ckpts = 8; // --ctx-checkpoints
+    std::vector<CkptPart> parts;
+    PinnedSlabs mem;
+    uint64_t clock = 0;
+    uint64_t hits = 0, misses = 0, cached_tokens = 0, evictions = 0;
 
     static size_t align64(size_t n) { return (n + 63ULL) & ~63ULL; }
 
-    void init(int num_slots, bool with_dflash) {
-        destroy();
-        if (num_slots <= 0) {
-            enabled = false;
-            return;
-        }
-        slots.resize(num_slots);
-        for (int i = 0; i < num_slots; ++i) {
-            Slot& s = slots[i];
-            s.has_df = with_dflash;
-            size_t cur = 0;
-            s.off_gdn_state = cur; cur += align64(30ULL * GDN_STATE_BYTES);
-            s.off_gdn_conv  = cur; cur += align64(30ULL * GDN_CONV_BYTES);
-            s.off_ple_conv  = cur; cur += align64(PLE_CONV_BYTES);
-            s.off_ple_prev  = cur; cur += align64(PLE_PREV_BYTES);
-            s.off_idx_tail  = cur; cur += align64((size_t)NUM_QSA_LAYERS * IDX_TAIL_BYTES);
-            if (with_dflash) {
-                s.off_df_k = cur; cur += align64((size_t)DF_NUM_LAYERS * DF_KV_BYTES);
-                s.off_df_v = cur; cur += align64((size_t)DF_NUM_LAYERS * DF_KV_BYTES);
-            }
-            s.blob_bytes = cur;
-            cudaError_t rc = cudaHostAlloc(&s.h_blob, s.blob_bytes, cudaHostAllocDefault);
-            if (rc != cudaSuccess) {
-                cudaGetLastError();
-                fprintf(stderr, "WARNING: HybridPrefixCache failed to allocate %.1f MiB pinned RAM for slot %d; truncating to %d slots.\n",
-                        (double)s.blob_bytes / (1024.0 * 1024.0), i, i);
-                slots.resize(i);
-                break;
-            }
-        }
-        enabled = !slots.empty();
-        if (enabled) {
-            double mb_each = (double)slots[0].blob_bytes / (1024.0 * 1024.0);
-            printf("HybridPrefixCache initialized: %zu slots x %.1f MiB = %.1f MiB pinned RAM\n",
-                   slots.size(), mb_each, mb_each * (double)slots.size());
-        }
+    void add_part(void* dev, size_t bytes) {
+        parts.push_back({static_cast<uint8_t*>(dev), bytes, mem.slab_bytes});
+        mem.slab_bytes += align64(bytes);
     }
 
-    void destroy() {
-        for (auto& s : slots) {
-            if (s.h_blob) {
-                cudaError_t rc = cudaFreeHost(s.h_blob);
-                if (rc != cudaSuccess && rc != cudaErrorCudartUnloading) cudaGetLastError();
-                s.h_blob = nullptr;
-            }
-        }
-        slots.clear();
-        live_tokens.clear();
-        enabled = false;
+    // Call after every add_part(). Stays disabled when the budget does not hold a single checkpoint.
+    void init(size_t budget_bytes, int max_ckpts_, int chunk_) {
+        chunk = chunk_;
+        max_ckpts = max_ckpts_;
+        mem.budget = budget_bytes;
+        enabled = (max_ckpts > 0 && mem.slab_bytes > 0 && budget_bytes >= mem.slab_bytes);
     }
 
-    ~HybridPrefixCache() { destroy(); }
+    static bool is_pow2(int x) { return x > 0 && (x & (x - 1)) == 0; }
 
-    void invalidate_all() {
-        for (auto& s : slots) {
-            s.pos = 0;
-            s.prefix_ids.clear();
-        }
-        live_tokens.clear();
+    // Placement: the last chunk boundary below the prompt length, and the power-of-two boundaries.
+    bool wants_ckpt(int pos, int n_prompt) const {
+        if (pos <= 0 || pos >= n_prompt || pos % chunk != 0) return false;
+        return pos == ((n_prompt - 1) / chunk) * chunk || is_pow2(pos / chunk);
     }
 
-    // Invalidate any checkpoint that is no longer a prefix of live_tokens[0..valid_len-1]
-    void invalidate_after(int valid_len) {
-        for (auto& s : slots) {
-            if (s.pos > valid_len) {
-                s.pos = 0;
-                s.prefix_ids.clear();
-            }
-        }
+    // Does the full chunk that ends at `end` lie in the last `win` positions before a boundary that
+    // wants_ckpt() checkpoints? A checkpoint keeps the drafter's context of exactly those positions.
+    bool ring_wants(int end, int n_prompt, int win) const {
+        const int last = ((n_prompt - 1) / chunk) * chunk;
+        if (end > last) return false;
+        if (end > last - win) return true;
+        int b = chunk;
+        while (b < end) b <<= 1;
+        return b < n_prompt && end > b - win;
     }
 
-    // Find deepest checkpoint matching both live_tokens (currently in QSA KV!) and new_ids,
-    // strictly leaving at least 1 token in new_ids to run through forward_target_body.
-    int find_best_slot(const std::vector<int64_t>& new_ids) const {
-        if (!enabled || live_tokens.empty() || new_ids.size() <= 64) return -1;
-        size_t max_cmp = std::min(live_tokens.size(), new_ids.size() - 1);
-        size_t lcp = 0;
-        while (lcp < max_cmp && live_tokens[lcp] == new_ids[lcp]) ++lcp;
-        if (lcp < 64) return -1;
-
-        int best_idx = -1;
-        int best_pos = 0;
-        for (int i = 0; i < (int)slots.size(); ++i) {
-            const Slot& s = slots[i];
-            if (s.pos <= 0 || (size_t)s.pos > lcp) continue;
-            if ((int)s.prefix_ids.size() != s.pos) continue;
-            // Verify exact token identity against new_ids
-            if (std::memcmp(s.prefix_ids.data(), new_ids.data(), (size_t)s.pos * sizeof(int64_t)) == 0) {
-                if (s.pos > best_pos) {
-                    best_pos = s.pos;
-                    best_idx = i;
-                }
-            }
+    // Which checkpoint goes when a conversation holds more than max_ckpts (ascending by pos, newest last):
+    // the shallowest that is not on a power-of-two boundary, else the shallowest.
+    int drop_index(const std::vector<SlotCkpt>& ckpts) const {
+        for (int i = 0; i + 1 < (int)ckpts.size(); ++i) {
+            if (!is_pow2(ckpts[i].pos / chunk)) return i;
         }
-        return best_idx;
-    }
-
-    int choose_victim_slot(int pos) const {
-        // Reuse existing slot at exact same pos if present
-        for (int i = 0; i < (int)slots.size(); ++i) {
-            if (slots[i].pos == pos) return i;
-        }
-        // Otherwise pick an empty slot first
-        for (int i = 0; i < (int)slots.size(); ++i) {
-            if (slots[i].pos == 0) return i;
-        }
-        // Otherwise evict LRU slot (keeping slot 0 if it's the earliest shared prefix? LRU naturally keeps hot ones)
-        int victim = 0;
-        uint64_t min_stamp = slots[0].stamp;
-        for (int i = 1; i < (int)slots.size(); ++i) {
-            if (slots[i].stamp < min_stamp) {
-                min_stamp = slots[i].stamp;
-                victim = i;
-            }
-        }
-        return victim;
-    }
-
-    void save_checkpoint(
-        int pos,
-        const int64_t* tokens_ptr,
-        float* const* d_gdn_state,
-        float* const* d_gdn_conv_state,
-        const __nv_bfloat16* d_ple_conv_state,
-        const int64_t* d_ple_prev,
-        __nv_bfloat16* const* d_idx_tail,
-        __nv_bfloat16* const* d_df_k_cache,
-        __nv_bfloat16* const* d_df_v_cache,
-        bool has_dflash,
-        cudaStream_t stream
-    ) {
-        if (!enabled || pos <= 0 || (pos & 63) != 0) return;
-        int idx = choose_victim_slot(pos);
-        Slot& s = slots[idx];
-        s.pos = pos;
-        s.stamp = ++clock_tick;
-        s.prefix_ids.assign(tokens_ptr, tokens_ptr + pos);
-
-        for (int i = 0; i < 30; ++i) {
-            cudaMemcpyAsync(s.h_blob + s.off_gdn_state + (size_t)i * GDN_STATE_BYTES,
-                            d_gdn_state[i], GDN_STATE_BYTES, cudaMemcpyDeviceToHost, stream);
-            cudaMemcpyAsync(s.h_blob + s.off_gdn_conv + (size_t)i * GDN_CONV_BYTES,
-                            d_gdn_conv_state[i], GDN_CONV_BYTES, cudaMemcpyDeviceToHost, stream);
-        }
-        cudaMemcpyAsync(s.h_blob + s.off_ple_conv, d_ple_conv_state, PLE_CONV_BYTES, cudaMemcpyDeviceToHost, stream);
-        cudaMemcpyAsync(s.h_blob + s.off_ple_prev, d_ple_prev, PLE_PREV_BYTES, cudaMemcpyDeviceToHost, stream);
-        for (int q = 0; q < NUM_QSA_LAYERS; ++q) {
-            cudaMemcpyAsync(s.h_blob + s.off_idx_tail + (size_t)q * IDX_TAIL_BYTES,
-                            d_idx_tail[q], IDX_TAIL_BYTES, cudaMemcpyDeviceToHost, stream);
-        }
-        if (has_dflash && s.has_df) {
-            for (int l = 0; l < DF_NUM_LAYERS; ++l) {
-                cudaMemcpyAsync(s.h_blob + s.off_df_k + (size_t)l * DF_KV_BYTES,
-                                d_df_k_cache[l], DF_KV_BYTES, cudaMemcpyDeviceToHost, stream);
-                cudaMemcpyAsync(s.h_blob + s.off_df_v + (size_t)l * DF_KV_BYTES,
-                                d_df_v_cache[l], DF_KV_BYTES, cudaMemcpyDeviceToHost, stream);
-            }
-        }
-    }
-
-    int restore_checkpoint(
-        int slot_idx,
-        float* const* d_gdn_state,
-        float* const* d_gdn_conv_state,
-        __nv_bfloat16* d_ple_conv_state,
-        int64_t* d_ple_prev,
-        __nv_bfloat16* const* d_idx_tail,
-        __nv_bfloat16* const* d_df_k_cache,
-        __nv_bfloat16* const* d_df_v_cache,
-        bool has_dflash,
-        cudaStream_t stream
-    ) {
-        Slot& s = slots[slot_idx];
-        s.stamp = ++clock_tick;
-        for (int i = 0; i < 30; ++i) {
-            cudaMemcpyAsync(d_gdn_state[i], s.h_blob + s.off_gdn_state + (size_t)i * GDN_STATE_BYTES,
-                            GDN_STATE_BYTES, cudaMemcpyHostToDevice, stream);
-            cudaMemcpyAsync(d_gdn_conv_state[i], s.h_blob + s.off_gdn_conv + (size_t)i * GDN_CONV_BYTES,
-                            GDN_CONV_BYTES, cudaMemcpyHostToDevice, stream);
-        }
-        cudaMemcpyAsync(d_ple_conv_state, s.h_blob + s.off_ple_conv, PLE_CONV_BYTES, cudaMemcpyHostToDevice, stream);
-        cudaMemcpyAsync(d_ple_prev, s.h_blob + s.off_ple_prev, PLE_PREV_BYTES, cudaMemcpyHostToDevice, stream);
-        for (int q = 0; q < NUM_QSA_LAYERS; ++q) {
-            cudaMemcpyAsync(d_idx_tail[q], s.h_blob + s.off_idx_tail + (size_t)q * IDX_TAIL_BYTES,
-                            IDX_TAIL_BYTES, cudaMemcpyHostToDevice, stream);
-        }
-        if (has_dflash && s.has_df) {
-            for (int l = 0; l < DF_NUM_LAYERS; ++l) {
-                cudaMemcpyAsync(d_df_k_cache[l], s.h_blob + s.off_df_k + (size_t)l * DF_KV_BYTES,
-                                DF_KV_BYTES, cudaMemcpyHostToDevice, stream);
-                cudaMemcpyAsync(d_df_v_cache[l], s.h_blob + s.off_df_v + (size_t)l * DF_KV_BYTES,
-                                DF_KV_BYTES, cudaMemcpyHostToDevice, stream);
-            }
-        }
-        hits++;
-        saved_tokens_total += (uint64_t)s.pos;
-        return s.pos;
+        return 0;
     }
 };
 

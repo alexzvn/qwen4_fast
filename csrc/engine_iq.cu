@@ -45,6 +45,7 @@
 #include "model_format_iq.hpp"
 #include "kernels_iq_sm86.cuh"
 #include "cpu_moe_iq.hpp"
+#include "prefix_cache.cuh"
 #include "sampling.cuh"
 
 using namespace q4iq;
@@ -326,6 +327,12 @@ struct GenSession {
     int cur_pos = 0, df_ctx_len = 0;
     int park = -1;
     std::vector<int32_t> pf_hits; // hybrid expert offload: this prefill's expert hit counts while another session runs
+
+    // Prompt cache (--cache-ram): prompt tokens this request did not have to read, the checkpoints its slot can
+    // be resumed from (ascending), and when the slot went idle (the least recently used idle slot goes first)
+    int cache_start = 0;
+    std::vector<SlotCkpt> ckpts;
+    uint64_t idle_stamp = 0;
 
     // Wall-clock stats (include time spent parked while other slots ran)
     double t_begin = 0.0, t_dec0 = 0.0, pf_sec = 1e-9, dec_sec = 1e-9, avg_accept = 1.0;
@@ -640,6 +647,11 @@ struct Qwen4IQEngine {
     uint64_t slot_switches_mid_prefill = 0; // of those, the ones that parked a session between two prefill chunks
     double slot_switch_ms_sum = 0.0, slot_switch_ms_last = 0.0, slot_switch_ms_ema = 0.0;
     bool pool_on = false;
+
+    // Prompt cache: `idle` are requests that ended but still own their sequence state (the live buffers or a
+    // parked region), so a later prompt with the same start can continue from one of their checkpoints.
+    PromptCache pcache;
+    std::vector<std::unique_ptr<GenSession>> idle;
 
     // ========================================================================
     // Universal Matrix Multiply Dispatcher (Wave 4.5: s8tc_packed + BF16-TC + cuBLAS BF16-TC!)
@@ -3051,7 +3063,7 @@ struct Qwen4IQEngine {
             slot_switch_ms_sum += slot_switch_ms_last;
             slot_switch_ms_ema = (slot_switches == 0) ? slot_switch_ms_last : (0.8 * slot_switch_ms_ema + 0.2 * slot_switch_ms_last);
             slot_switches++;
-            if (from != nullptr && from->phase == GenSession::PREFILL) slot_switches_mid_prefill++;
+            if (from != nullptr && from->started && from->phase == GenSession::PREFILL) slot_switches_mid_prefill++;
             parks[region].used = (from != nullptr);
             if (from != nullptr) from->park = region;
             to->park = -1;
@@ -3069,6 +3081,138 @@ struct Qwen4IQEngine {
         if (live_sess == s) { live_sess = nullptr; pool_hold(false); }
     }
 
+    // ------------------------------------------------------------------------
+    // Prompt cache: idle slots + recurrent checkpoints in pinned host RAM (design: prefix_cache.cuh)
+    // ------------------------------------------------------------------------
+    // A checkpoint is the state reset_state() clears plus the drafter's context ring; everything else that
+    // reset_state() sets is the same at every prefill boundary, so a resume resets first and then restores.
+    void cache_init(int ram_mib, int max_ckpts) {
+        if (ram_mib <= 0 || max_ckpts <= 0) return;
+        for (int i = 0; i < 30; ++i) pcache.add_part(d_gdn_state[i], 32 * 128 * 128 * sizeof(float));
+        for (int i = 0; i < 30; ++i) pcache.add_part(d_gdn_conv_state[i], 3 * GDN_QKV_DIM * sizeof(float));
+        pcache.add_part(d_ple_conv_state, 9 * HC_DIM * sizeof(__nv_bfloat16));
+        pcache.add_part(d_ple_prev, 2 * sizeof(int64_t));
+        for (int q = 0; q < NUM_QSA_LAYERS; ++q) pcache.add_part(d_idx_tail[q], 3 * 128 * sizeof(__nv_bfloat16));
+        if (has_dflash) {
+            for (int l = 0; l < DF_NUM_LAYERS; ++l) {
+                pcache.add_part(d_df_k_cache[l], (size_t)DF_SLIDING_WIN * 2 * 128 * sizeof(__nv_bfloat16));
+                pcache.add_part(d_df_v_cache[l], (size_t)DF_SLIDING_WIN * 2 * 128 * sizeof(__nv_bfloat16));
+            }
+        }
+        pcache.init((size_t)ram_mib << 20, max_ckpts, pf_chunk);
+        if (!pcache.enabled) {
+            fprintf(stderr, "[cache] --cache-ram %d is below one checkpoint (%.1f MiB): prompt cache off\n",
+                    ram_mib, pcache.mem.slab_bytes / 1048576.0);
+            return;
+        }
+        printf("[cache] cache_ram_mib=%d ctx_checkpoints=%d checkpoint_mib=%.1f kv_bytes_per_token=%.0f chunk=%d\n",
+               ram_mib, max_ckpts, pcache.mem.slab_bytes / 1048576.0, slot_token_bytes, pf_chunk);
+    }
+
+    // Deepest checkpoint of an idle slot that a prompt can continue from: inside the common prefix, and below
+    // the prompt length so that at least one token is left to read.
+    int cache_resume_pos(const GenSession& h, const std::vector<int64_t>& ids) const {
+        const size_t lim = std::min(h.prompt_ids.size(), ids.size() - 1);
+        size_t lcp = 0;
+        while (lcp < lim && h.prompt_ids[lcp] == ids[lcp]) ++lcp;
+        int pos = 0;
+        for (const SlotCkpt& c : h.ckpts) {
+            if ((size_t)c.pos <= lcp) pos = c.pos;
+        }
+        return pos;
+    }
+
+    // Drop the least recently used idle slot: its location and its checkpoints are free at once.
+    bool cache_drop_lru() {
+        if (idle.empty()) return false;
+        size_t lru = 0;
+        for (size_t i = 1; i < idle.size(); ++i) {
+            if (idle[i]->idle_stamp < idle[lru]->idle_stamp) lru = i;
+        }
+        for (const SlotCkpt& c : idle[lru]->ckpts) pcache.mem.give(c.blob);
+        slot_release(idle[lru].get());
+        idle.erase(idle.begin() + lru);
+        pcache.evictions++;
+        return true;
+    }
+
+    // A new request (n_active counts it) takes over the idle slot it can resume deepest from. Without one it
+    // starts cold, and idle slots go until a location is left for it.
+    void cache_admit(GenSession& s, size_t n_active) {
+        if (!pcache.enabled) return;
+        int best = -1, best_pos = 0;
+        for (int i = 0; i < (int)idle.size(); ++i) {
+            const int pos = cache_resume_pos(*idle[i], s.prompt_ids);
+            if (pos > best_pos) { best = i; best_pos = pos; }
+        }
+        if (best < 0) {
+            pcache.misses++;
+            while (n_active + idle.size() > (size_t)n_slots && cache_drop_lru()) {}
+            return;
+        }
+        GenSession& h = *idle[best];
+        while (h.ckpts.back().pos > best_pos) { // past the common prefix: the new prompt overwrites that KV
+            pcache.mem.give(h.ckpts.back().blob);
+            h.ckpts.pop_back();
+        }
+        s.ckpts = std::move(h.ckpts);
+        s.cache_start = best_pos;
+        s.park = h.park;
+        s.cur_pos = best_pos; // all a switch has to bring back from a parked region
+        if (live_sess == &h) { live_sess = &s; cur_pos = best_pos; }
+        idle.erase(idle.begin() + best);
+        pcache.hits++;
+        pcache.cached_tokens += (uint64_t)best_pos;
+    }
+
+    // Continue at the checkpoint cache_admit() chose; the KV of [0, cache_start) is already in the live buffers.
+    void cache_resume(GenSession& s) {
+        const uint8_t* blob = s.ckpts.back().blob;
+        for (const CkptPart& p : pcache.parts) {
+            CUDA_CHECK(cudaMemcpyAsync(p.dev, blob + p.off, p.bytes, cudaMemcpyHostToDevice, stream));
+        }
+        cur_pos = s.cache_start;
+        df_ctx_len = s.cache_start;
+        s.pf_p = s.cache_start;
+    }
+
+    // Prefill reached the chunk boundary `pos`, below the prompt length: save the recurrent state if the
+    // placement wants it there. A conversation at its limit reuses the slab of the checkpoint it gives up.
+    void cache_checkpoint(GenSession& s, int pos) {
+        if (!pcache.wants_ckpt(pos, (int)s.prompt_ids.size())) return;
+        uint8_t* blob = nullptr;
+        if ((int)s.ckpts.size() >= pcache.max_ckpts) {
+            const int i = pcache.drop_index(s.ckpts);
+            blob = s.ckpts[i].blob;
+            s.ckpts.erase(s.ckpts.begin() + i);
+        } else {
+            blob = pcache.mem.take();
+            while (blob == nullptr && cache_drop_lru()) blob = pcache.mem.take();
+            if (blob == nullptr) return;
+        }
+        for (const CkptPart& p : pcache.parts) {
+            CUDA_CHECK(cudaMemcpyAsync(blob + p.off, p.dev, p.bytes, cudaMemcpyDeviceToHost, stream));
+        }
+        s.ckpts.push_back({pos, blob});
+    }
+
+    // A finished or cancelled request leaves the scheduler. With checkpoints its slot stays, idle, for a later
+    // prompt that starts with the same tokens; without any (always so without --cache-ram) it is free at once.
+    void slot_finish(std::unique_ptr<GenSession> s) {
+        if (s->ckpts.empty()) { slot_release(s.get()); return; }
+        const int keep = s->ckpts.back().pos; // nothing past the deepest checkpoint can be resumed
+        s->prompt_ids.resize(keep);
+        s->phase = GenSession::FINISHED;
+        s->hist = {};
+        s->out = {};
+        s->ngram4_pos = {};
+        s->pf_hits = {};
+        s->idle_stamp = ++pcache.clock;
+        if (live_sess == s.get()) { cur_pos = keep; pool_hold(false); }
+        else s->cur_pos = keep;
+        idle.push_back(std::move(s));
+    }
+
     // Hybrid CPU MoE pool on/off, without re-waking the workers on every decode step.
     void pool_hold(bool on) {
         on = on && hybrid_offload;
@@ -3084,6 +3228,7 @@ struct Qwen4IQEngine {
         s.rng.seed(s.cfg.seed);
         s.t_begin = now_sec();
         reset_state();
+        if (s.cache_start > 0) cache_resume(s);
         if (hybrid_offload) {
             memset(h_pf_prompt_hits, 0, sizeof(h_pf_prompt_hits));
         }
@@ -3110,6 +3255,12 @@ struct Qwen4IQEngine {
             CUDA_CHECK(cudaMemcpyAsync(d_tok_ids, ids.data() + p, B * sizeof(int64_t), cudaMemcpyHostToDevice, stream));
             forward_target_body(B, false, sparse, nullptr, p, is_last);
             if (hybrid_offload && B <= 8) CUDA_CHECK(cudaStreamSynchronize(stream));
+            // A checkpoint saves the drafter ring, and a later prompt of another length attends to positions
+            // that this prompt's window leaves out: commit those too. The rule below is unchanged and
+            // overwrites its own share, so the ring at the end of prefill is the one of a run without cache.
+            if (has_dflash && pcache.enabled && p < df_win_start && pcache.ring_wants(p + B, N, DF_SLIDING_WIN)) {
+                dflash2_commit_ctx(B, nullptr, p);
+            }
             if (has_dflash && p + B > df_win_start) {
                 int skip = std::max(0, df_win_start - p);
                 if (skip == 0) {
@@ -3123,6 +3274,7 @@ struct Qwen4IQEngine {
             }
             cur_pos = p + B;
             s.pf_p = p + B;
+            if (pcache.enabled && !is_last) cache_checkpoint(s, p + B);
             pool_hold(false);
         }
         if (!is_last) return false;
@@ -3731,6 +3883,7 @@ int main(int argc, char** argv) {
     bool allow_expert_offload = false;
     int slots = 1, slot_ctx = 0, quantum_steps = 0;
     double quantum_ms = 30.0;
+    int cache_ram = 6144, ctx_checkpoints = 8;
     bool allow_sampling = false;
     q4_sample::SampleConfig sample_cfg;
 
@@ -3778,6 +3931,8 @@ int main(int argc, char** argv) {
         else if (a == "--slot-quantum-ms") quantum_ms   = std::stod(next());
         else if (a == "--slot-quantum-steps") quantum_steps = std::stoi(next());
         else if (a == "--allow-expert-offload") allow_expert_offload = true;
+        else if (a == "--cache-ram")       cache_ram    = std::stoi(next());
+        else if (a == "--ctx-checkpoints") ctx_checkpoints = std::stoi(next());
         else if (a == "--kv") {
             std::string km = next();
             if      (km == "bf16") kv_mode = 0;
@@ -3834,15 +3989,20 @@ int main(int argc, char** argv) {
         //        GEN_S <id> <mode> <max_new> <temp> <top_p> <top_k> <seed> <stops|-> <ids>
         //        CANCEL <id> | STAT | QUIT
         //   out: T <id> <ids>                                              tokens of one decode step
-        //        DONE <id> <n_out> <pf_tps> <dec_tps> <avg_accept> <ok|cancelled>
+        //        DONE <id> <n_out> <pf_tps> <dec_tps> <avg_accept> <ok|cancelled> [<cached>]
         //        ERR <id> <bad_request|empty_prompt|prompt_too_long n max|duplicate_id|busy>
         // Up to --slots requests run at once, time-sliced one prefill chunk / decode step at a time.
         // The engine does not queue: a request beyond --slots gets ERR busy (the client queues).
+        // With --cache-ram > 0, READY and STAT carry cache fields and DONE ends with <cached>, the prompt
+        // tokens the request continued from instead of reading; with --cache-ram 0 every line is as before.
         std::vector<int64_t> w_ids = {9707, 1879};
         double wp = 0.0, wd = 0.0, wa = 1.0;
         eng.generate_nospec(w_ids, 4, stop_ids, wp, wd);
         if (eng.has_dflash) eng.generate_spec(w_ids, 8, stop_ids, true, wp, wd, wa);
-        printf("READY slots=%d slot_ctx=%d\n", eng.n_slots, eng.max_seq);
+        eng.cache_init(cache_ram, ctx_checkpoints);
+        printf("READY slots=%d slot_ctx=%d", eng.n_slots, eng.max_seq);
+        if (eng.pcache.enabled) printf(" cache_ram=%zu ctx_checkpoints=%d", eng.pcache.mem.budget >> 20, eng.pcache.max_ckpts);
+        printf("\n");
         fflush(stdout);
 
         std::mutex mu;
@@ -3870,7 +4030,9 @@ int main(int argc, char** argv) {
             const double dec_s = (s.phase == GenSession::DECODE) ? (now_sec() - s.t_dec0) : s.dec_sec;
             if (s.out.size() > 1 && dec_s > 0.0) dec_tps = (double)(s.out.size() - 1) / dec_s;
             const double acc = (s.steps > 0 && s.spec) ? ((double)s.total_acc / s.steps) : 1.0;
-            printf("DONE %s %zu %.1f %.1f %.3f %s\n", s.id.c_str(), s.out.size(), pf_tps, dec_tps, acc, cancelled ? "cancelled" : "ok");
+            printf("DONE %s %zu %.1f %.1f %.3f %s", s.id.c_str(), s.out.size(), pf_tps, dec_tps, acc, cancelled ? "cancelled" : "ok");
+            if (eng.pcache.enabled) printf(" %d", s.cache_start);
+            printf("\n");
         };
         bool quit = false;
         const GenSession* turn = nullptr; // session holding the current quantum
@@ -3882,10 +4044,18 @@ int main(int argc, char** argv) {
             iss >> cmd;
             if (cmd == "QUIT") { quit = true; return; }
             if (cmd == "STAT") {
-                printf("STAT slots=%d busy=%zu slot_ctx=%d switches=%llu switches_mid_prefill=%llu switch_ms_avg=%.3f switch_ms_last=%.3f\n",
+                printf("STAT slots=%d busy=%zu slot_ctx=%d switches=%llu switches_mid_prefill=%llu switch_ms_avg=%.3f switch_ms_last=%.3f",
                        eng.n_slots, active.size(), eng.max_seq, (unsigned long long)eng.slot_switches,
                        (unsigned long long)eng.slot_switches_mid_prefill,
                        eng.slot_switches ? eng.slot_switch_ms_sum / (double)eng.slot_switches : 0.0, eng.slot_switch_ms_last);
+                if (eng.pcache.enabled) {
+                    const PinnedSlabs& mem = eng.pcache.mem;
+                    printf(" idle=%zu cache_ram=%zu cache_bytes=%zu cache_entries=%zu cache_ckpts=%zu cache_hits=%llu cache_misses=%llu cache_tokens=%llu cache_evictions=%llu",
+                           eng.idle.size(), mem.budget >> 20, mem.used_bytes(), eng.idle.size(), mem.slabs.size() - mem.free_slabs.size(),
+                           (unsigned long long)eng.pcache.hits, (unsigned long long)eng.pcache.misses,
+                           (unsigned long long)eng.pcache.cached_tokens, (unsigned long long)eng.pcache.evictions);
+                }
+                printf("\n");
                 return;
             }
             if (!(iss >> id)) { printf("ERR - bad_request\n"); return; }
@@ -3894,8 +4064,9 @@ int main(int argc, char** argv) {
                 if (it == active.end()) return; // already finished: its DONE is on the wire
                 report_done(**it, true);
                 if (turn == it->get()) turn = nullptr; // a later session may reuse this address
-                eng.slot_release(it->get());
+                std::unique_ptr<GenSession> gone = std::move(*it);
                 active.erase(it);
+                eng.slot_finish(std::move(gone));
                 return;
             }
             auto s = std::make_unique<GenSession>();
@@ -3924,6 +4095,7 @@ int main(int argc, char** argv) {
             s->max_new = std::min(std::max(s->max_new, 1), avail);
             s->spec = (req_mode != "nospec" && eng.has_dflash);
             s->use_prompt_lookup = (req_mode == "hybrid");
+            eng.cache_admit(*s, active.size() + 1);
             active.push_back(std::move(s));
         };
 
@@ -3966,8 +4138,9 @@ int main(int argc, char** argv) {
             }
             if (done) {
                 report_done(s, false);
-                eng.slot_release(&s);
+                std::unique_ptr<GenSession> gone = std::move(active.front());
                 active.pop_front();
+                eng.slot_finish(std::move(gone));
                 turn = nullptr;
             } else if (active.size() > 1 &&
                        ((quantum_steps > 0 && turn_steps >= quantum_steps) || (now_sec() - turn_t0) * 1e3 >= turn_ms)) {
