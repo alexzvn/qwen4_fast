@@ -771,6 +771,7 @@ class EngineWorker:
         self._write_mu = threading.Lock()   # engine stdin
         self._stat_mu = threading.Lock()
         self._stat_replies: "queue.Queue[str]" = queue.Queue()
+        self._stat_last: Dict[str, str] = {}  # the engine's last STAT reply; the reader thread keeps it for /health
         self._mu = threading.Lock()         # everything below
         self._busy = 0
         self._waiters: "deque[threading.Event]" = deque()
@@ -829,9 +830,12 @@ class EngineWorker:
             self.cache_ram = int(info.get("cache_ram", 0))
             self.ctx_checkpoints = int(info.get("ctx_checkpoints", 0))
             self.proc = proc
+            self._stat_last = {}
             with self._mu:
                 self._routed = proc
             threading.Thread(target=self._read_engine, args=(proc,), name="engine-reader", daemon=True).start()
+            if self.cache_ram > 0:
+                self._ask_stat(proc)
             cache_desc = f", prompt cache {self.cache_ram} MiB" if self.cache_ram > 0 else ""
             print(f"[serve] Engine READY (weights resident in VRAM, {self.slots} slot(s){cache_desc}).", flush=True)
 
@@ -916,17 +920,28 @@ class EngineWorker:
                 return {}
         return dict(kv.split("=", 1) for kv in reply.split() if "=" in kv)
 
+    def _ask_stat(self, proc: "subprocess.Popen[str]") -> None:
+        """Ask for a STAT without waiting; the reader thread keeps the reply in `_stat_last`."""
+        try:
+            self._write(proc, "STAT\n")
+        except (OSError, ValueError):
+            pass
+
     def cache_status(self, stat: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
-        """Prompt cache counters from the engine's STAT (`stat`, or a fresh one); only `enabled` without a cache."""
+        """Prompt cache counters from the engine's STAT; only `enabled` without a cache.
+
+        Without `stat` they come from the last reply the engine sent (one follows every finished request), so the
+        call never waits for an engine that is inside a long prefill step.
+        """
         if self.cache_ram <= 0:
             return {"enabled": False}
-        st = self.engine_stat() if stat is None else stat
+        st = self._stat_last if stat is None else stat
         status: Dict[str, Any] = {"enabled": True, "ram_mib": self.cache_ram, "ctx_checkpoints": self.ctx_checkpoints}
         if "checkpoint_mib" in self.cache_report:
             status["checkpoint_mib"] = float(self.cache_report["checkpoint_mib"])
             status["kv_bytes_per_token"] = int(float(self.cache_report["kv_bytes_per_token"]))
         if "cache_hits" not in st:
-            return status  # the engine did not answer in time
+            return status  # no STAT reply yet
         status.update({
             "ram_mib": int(st["cache_ram"]),  # lower than asked for when the engine could not pin that much
             "ram_bytes": int(st["cache_bytes"]),
@@ -984,6 +999,7 @@ class EngineWorker:
         for line in proc.stdout:
             kind, _, rest = line.strip().partition(" ")
             if kind == "STAT":
+                self._stat_last = dict(kv.split("=", 1) for kv in rest.split() if "=" in kv)
                 self._stat_replies.put(rest)
                 continue
             if kind not in ("T", "DONE", "ERR"):
@@ -1013,6 +1029,8 @@ class EngineWorker:
                 if len(parts) > 5:
                     stats["cached_tokens"] = int(parts[5])  # only an engine with a prompt cache reports it
                 lease.events.put(("done", stats))
+                if self.cache_ram > 0:
+                    self._ask_stat(proc)  # the engine answers with the counters as this request left them
             else:
                 lease.events.put(("err", rest))
             self._free_slot()

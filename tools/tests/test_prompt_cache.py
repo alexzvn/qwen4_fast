@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import os
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
@@ -124,9 +126,15 @@ class Counters(CacheCase):
         messages = [{"role": "user", "content": QUESTION * 3}]
         n = self.chat(messages)["usage"]["prompt_tokens"]
         self.chat(messages)
-        status, health = self.srv.get("/health")
-        self.assertEqual(status, 200)
-        cache = health["cache"]
+        # /health shows the counters the engine last sent; they follow a finished request within moments
+        deadline = time.monotonic() + 5.0
+        while True:
+            status, health = self.srv.get("/health")
+            self.assertEqual(status, 200)
+            cache = health["cache"]
+            if cache.get("hits") == 1 or time.monotonic() > deadline:
+                break
+            time.sleep(0.01)
         self.assertEqual(
             {k: cache[k] for k in ("enabled", "ram_mib", "hits", "misses", "cached_tokens", "entries", "evictions")},
             {"enabled": True, "ram_mib": 64, "hits": 1, "misses": 1, "cached_tokens": last_boundary(n), "entries": 1, "evictions": 0},
@@ -137,6 +145,22 @@ class Counters(CacheCase):
         self.assertEqual(status, 200)
         self.assertEqual(slots["cache"], cache)
         self.assertEqual(slots["cache"]["slot_hits"], 1)  # the slot that read the prompt still held it
+
+    def test_health_does_not_wait_for_a_busy_engine(self) -> None:
+        srv = Server(slots=1, step_ms=1, engine_args=("--cache-ram", "64", "--prefill-chunk", "4096", "--prefill-ms", "1500"))
+        try:
+            request = threading.Thread(target=lambda: srv.post("/v1/chat/completions", chat_body(QUESTION, max_tokens=2)))
+            request.start()
+            time.sleep(0.4)  # the engine is inside its one prefill step and answers nothing until it ends
+            t0 = time.monotonic()
+            status, health = srv.get("/health")
+            waited = time.monotonic() - t0
+            request.join()
+        finally:
+            srv.close()
+        self.assertEqual(status, 200)
+        self.assertLess(waited, 0.5)
+        self.assertEqual((health["cache"]["hits"], health["cache"]["misses"]), (0, 0))  # as the engine reported at startup
 
 
 class Eviction(CacheCase):
