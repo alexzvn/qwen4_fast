@@ -328,10 +328,11 @@ struct GenSession {
     int park = -1;
     std::vector<int32_t> pf_hits; // hybrid expert offload: this prefill's expert hit counts while another session runs
 
-    // Prompt cache (--cache-ram): prompt tokens this request did not have to read, the checkpoints its slot can
-    // be resumed from (ascending), and when the slot went idle (the least recently used idle slot goes first)
-    int cache_start = 0;
-    std::vector<SlotCkpt> ckpts;
+    // Prompt cache (--cache-ram): the boundary this request resumes at (prompt tokens it does not read), how
+    // many of those tokens its slot already held, the tree node of the last full chunk on its path (pinned;
+    // -1 = none yet), whether it stopped adding to the tree, and when its slot went idle
+    int cache_start = 0, cache_have = 0, cache_node = -1;
+    bool cache_off = false;
     uint64_t idle_stamp = 0;
 
     // Wall-clock stats (include time spent parked while other slots ran)
@@ -649,9 +650,10 @@ struct Qwen4IQEngine {
     bool pool_on = false;
 
     // Prompt cache: `idle` are requests that ended but still own their sequence state (the live buffers or a
-    // parked region), so a later prompt with the same start can continue from one of their checkpoints.
+    // parked region), so a later prompt with the same start can use their KV in place.
     PromptCache pcache;
     std::vector<std::unique_ptr<GenSession>> idle;
+    std::vector<uint8_t*> slot_live;      // live buffer addresses in slot layout order (host copy of d_live_tab)
 
     // ========================================================================
     // Universal Matrix Multiply Dispatcher (Wave 4.5: s8tc_packed + BF16-TC + cuBLAS BF16-TC!)
@@ -2992,7 +2994,7 @@ struct Qwen4IQEngine {
     }
 
     void allocate_slot_parks() {
-        std::vector<uint8_t*> live;
+        std::vector<uint8_t*>& live = slot_live;
         build_slot_layout(live);
         slot_park_bytes = 0;
         slot_fixed_bytes = 0;
@@ -3082,10 +3084,11 @@ struct Qwen4IQEngine {
     }
 
     // ------------------------------------------------------------------------
-    // Prompt cache: idle slots + recurrent checkpoints in pinned host RAM (design: prefix_cache.cuh)
+    // Prompt cache: chunk tree in pinned host RAM + idle slots (design: prefix_cache.cuh)
     // ------------------------------------------------------------------------
     // A checkpoint is the state reset_state() clears plus the drafter's context ring; everything else that
     // reset_state() sets is the same at every prefill boundary, so a resume resets first and then restores.
+    // A kv block is one chunk of every by-position buffer of the slot layout.
     void cache_init(int ram_mib, int max_ckpts) {
         if (ram_mib <= 0 || max_ckpts <= 0) return;
         for (int i = 0; i < 30; ++i) pcache.add_part(d_gdn_state[i], 32 * 128 * 128 * sizeof(float));
@@ -3099,108 +3102,140 @@ struct Qwen4IQEngine {
                 pcache.add_part(d_df_v_cache[l], (size_t)DF_SLIDING_WIN * 2 * 128 * sizeof(__nv_bfloat16));
             }
         }
+        for (const auto& g : xfer_groups) {
+            if (g.fixed_bytes != 0) continue;
+            for (int j = 0; j < g.n_bufs; ++j) pcache.add_kv_part(slot_live[g.tab_off + j], g.token_bytes, g.group_bytes);
+        }
         pcache.init((size_t)ram_mib << 20, max_ckpts, pf_chunk);
         if (!pcache.enabled) {
-            fprintf(stderr, "[cache] --cache-ram %d is below one checkpoint (%.1f MiB): prompt cache off\n",
-                    ram_mib, pcache.mem.slab_bytes / 1048576.0);
+            fprintf(stderr, "[cache] --cache-ram %d is below one checkpoint plus one slab of KV (%.1f MiB): prompt cache off\n",
+                    ram_mib, 2 * pcache.mem.slab_bytes / 1048576.0);
             return;
         }
-        printf("[cache] cache_ram_mib=%d ctx_checkpoints=%d checkpoint_mib=%.1f kv_bytes_per_token=%.0f chunk=%d\n",
-               ram_mib, max_ckpts, pcache.mem.slab_bytes / 1048576.0, slot_token_bytes, pf_chunk);
+        printf("[cache] cache_ram_mib=%d ctx_checkpoints=%d checkpoint_mib=%.1f kv_chunk_mib=%.2f kv_bytes_per_token=%.0f chunk=%d\n",
+               ram_mib, max_ckpts, pcache.mem.slab_bytes / 1048576.0, pcache.kv_bytes / 1048576.0, slot_token_bytes, pf_chunk);
     }
 
-    // Deepest checkpoint of an idle slot that a prompt can continue from: inside the common prefix, and below
-    // the prompt length so that at least one token is left to read.
-    int cache_resume_pos(const GenSession& h, const std::vector<int64_t>& ids) const {
-        const size_t lim = std::min(h.prompt_ids.size(), ids.size() - 1);
-        size_t lcp = 0;
-        while (lcp < lim && h.prompt_ids[lcp] == ids[lcp]) ++lcp;
-        int pos = 0;
-        for (const SlotCkpt& c : h.ckpts) {
-            if ((size_t)c.pos <= lcp) pos = c.pos;
+    // The chunk at `pos` between the live buffers and a kv block.
+    void cache_kv_copy(uint8_t* blob, int pos, bool to_device) {
+        for (const KvPart& p : pcache.kv_parts) {
+            const size_t n = pcache.kv_part_bytes(p);
+            if (to_device) CUDA_CHECK(cudaMemcpyAsync(p.dev + p.at(pos), blob + p.off, n, cudaMemcpyHostToDevice, stream));
+            else           CUDA_CHECK(cudaMemcpyAsync(blob + p.off, p.dev + p.at(pos), n, cudaMemcpyDeviceToHost, stream));
         }
-        return pos;
     }
 
-    // Drop the least recently used idle slot: its location and its checkpoints are free at once.
-    bool cache_drop_lru() {
+    void cache_ckpt_copy(uint8_t* blob, bool to_device) {
+        for (const CkptPart& p : pcache.parts) {
+            if (to_device) CUDA_CHECK(cudaMemcpyAsync(p.dev, blob + p.off, p.bytes, cudaMemcpyHostToDevice, stream));
+            else           CUDA_CHECK(cudaMemcpyAsync(blob + p.off, p.dev, p.bytes, cudaMemcpyDeviceToHost, stream));
+        }
+    }
+
+    // Drop the least recently used idle slot: its location is free at once. What the tree holds stays.
+    bool cache_drop_idle() {
         if (idle.empty()) return false;
         size_t lru = 0;
         for (size_t i = 1; i < idle.size(); ++i) {
             if (idle[i]->idle_stamp < idle[lru]->idle_stamp) lru = i;
         }
-        for (const SlotCkpt& c : idle[lru]->ckpts) pcache.mem.give(c.blob);
         slot_release(idle[lru].get());
         idle.erase(idle.begin() + lru);
-        pcache.evictions++;
         return true;
     }
 
-    // A new request (n_active counts it) takes over the idle slot it can resume deepest from. Without one it
-    // starts cold, and idle slots go until a location is left for it.
-    void cache_admit(GenSession& s, size_t n_active) {
-        if (!pcache.enabled) return;
-        int best = -1, best_pos = 0;
-        for (int i = 0; i < (int)idle.size(); ++i) {
-            const int pos = cache_resume_pos(*idle[i], s.prompt_ids);
-            if (pos > best_pos) { best = i; best_pos = pos; }
-        }
-        if (best < 0) {
-            pcache.misses++;
-            while (n_active + idle.size() > (size_t)n_slots && cache_drop_lru()) {}
-            return;
-        }
-        GenSession& h = *idle[best];
-        while (h.ckpts.back().pos > best_pos) { // past the common prefix: the new prompt overwrites that KV
-            pcache.mem.give(h.ckpts.back().blob);
-            h.ckpts.pop_back();
-        }
-        s.ckpts = std::move(h.ckpts);
-        s.cache_start = best_pos;
-        s.park = h.park;
-        s.cur_pos = best_pos; // all a switch has to bring back from a parked region
-        if (live_sess == &h) { live_sess = &s; cur_pos = best_pos; }
-        idle.erase(idle.begin() + best);
-        pcache.hits++;
-        pcache.cached_tokens += (uint64_t)best_pos;
+    // Tokens of full chunks, up to `limit`, that the KV of an idle slot has in common with a prompt.
+    int cache_slot_tokens(const GenSession& h, const std::vector<int64_t>& ids, int limit) const {
+        const size_t lim = std::min(h.prompt_ids.size(), (size_t)limit);
+        size_t n = 0;
+        while (n < lim && h.prompt_ids[n] == ids[n]) ++n;
+        return (int)(n / pf_chunk) * pf_chunk;
     }
 
-    // Continue at the checkpoint cache_admit() chose; the KV of [0, cache_start) is already in the live buffers.
-    void cache_resume(GenSession& s) {
-        const uint8_t* blob = s.ckpts.back().blob;
-        for (const CkptPart& p : pcache.parts) {
-            CUDA_CHECK(cudaMemcpyAsync(p.dev, blob + p.off, p.bytes, cudaMemcpyHostToDevice, stream));
+    // A new request (n_active counts it): find the checkpoint it can resume from and the idle slot that
+    // already holds the most of that prefix (the longest idle one among equals). Without such a slot it
+    // needs a location of its own, and idle slots go until one is left for it.
+    void cache_admit(GenSession& s, size_t n_active) {
+        if (!pcache.enabled) return;
+        const int N = (int)s.prompt_ids.size();
+        s.cache_off = !pcache.fits(N);
+        const PromptCache::Hit hit = pcache.lookup(s.prompt_ids.data(), N);
+        int best = -1, best_have = 0;
+        for (int i = 0; i < (int)idle.size() && hit.pos > 0; ++i) {
+            const int have = cache_slot_tokens(*idle[i], s.prompt_ids, hit.pos);
+            if (have > best_have || (best >= 0 && have == best_have && idle[i]->idle_stamp < idle[best]->idle_stamp)) {
+                best = i;
+                best_have = have;
+            }
         }
+        if (best >= 0) {
+            GenSession& h = *idle[best];
+            s.park = h.park;
+            s.cur_pos = best_have; // all a switch has to bring back from a parked region
+            if (live_sess == &h) { live_sess = &s; cur_pos = best_have; }
+            idle.erase(idle.begin() + best);
+        } else {
+            while (n_active + idle.size() > (size_t)n_slots && cache_drop_idle()) {}
+        }
+        if (hit.pos == 0) { pcache.misses++; return; }
+        s.cache_start = hit.pos;
+        s.cache_have = best_have;
+        s.cache_node = hit.node;
+        pcache.nodes[hit.node].pins++;
+        pcache.hits++;
+        pcache.cached_tokens += (uint64_t)hit.pos;
+        if (best_have == hit.pos) pcache.slot_hits++;
+    }
+
+    // Continue at the checkpoint cache_admit() found: bring in the chunks the slot does not hold yet, then
+    // the recurrent state.
+    void cache_resume(GenSession& s) {
+        for (int n = s.cache_node; n >= 0 && pcache.nodes[n].depth * pf_chunk > s.cache_have; n = pcache.nodes[n].parent) {
+            cache_kv_copy(pcache.nodes[n].kv, (pcache.nodes[n].depth - 1) * pf_chunk, true);
+        }
+        cache_ckpt_copy(pcache.nodes[s.cache_node].ckpt, true);
         cur_pos = s.cache_start;
         df_ctx_len = s.cache_start;
         s.pf_p = s.cache_start;
     }
 
-    // Prefill reached the chunk boundary `pos`, below the prompt length: save the recurrent state if the
-    // placement wants it there. A conversation at its limit reuses the slab of the checkpoint it gives up.
-    void cache_checkpoint(GenSession& s, int pos) {
-        if (!pcache.wants_ckpt(pos, (int)s.prompt_ids.size())) return;
-        uint8_t* blob = nullptr;
-        if ((int)s.ckpts.size() >= pcache.max_ckpts) {
-            const int i = pcache.drop_index(s.ckpts);
-            blob = s.ckpts[i].blob;
-            s.ckpts.erase(s.ckpts.begin() + i);
-        } else {
-            blob = pcache.mem.take();
-            while (blob == nullptr && cache_drop_lru()) blob = pcache.mem.take();
-            if (blob == nullptr) return;
+    // Prefill read the full chunk that ends at `end`, below the prompt length. The chunk becomes a node of the
+    // tree unless a request with the same prefix put it there before, and gets a checkpoint where the
+    // placement wants one. The request's pin moves along, so nothing on its path is evicted under it.
+    void cache_extend(GenSession& s, int end) {
+        if (s.cache_off) return;
+        const int64_t* toks = s.prompt_ids.data() + (end - pf_chunk);
+        const uint64_t key = pcache.child_key(s.cache_node, toks);
+        int c = pcache.find_child(s.cache_node, toks, key);
+        if (c < 0) {
+            c = pcache.add_child(s.cache_node, toks, key);
+            if (c < 0) { s.cache_off = true; return; }
+            cache_kv_copy(pcache.nodes[c].kv, end - pf_chunk, false);
         }
-        for (const CkptPart& p : pcache.parts) {
-            CUDA_CHECK(cudaMemcpyAsync(blob + p.off, p.dev, p.bytes, cudaMemcpyDeviceToHost, stream));
+        if (s.cache_node >= 0) pcache.nodes[s.cache_node].pins--;
+        pcache.nodes[c].pins++;
+        s.cache_node = c;
+        if (pcache.nodes[c].ckpt == nullptr && pcache.wants_ckpt(end, (int)s.prompt_ids.size())) {
+            uint8_t* blob = pcache.take_ckpt(c);
+            if (blob != nullptr) {
+                cache_ckpt_copy(blob, false);
+                pcache.set_ckpt(c, blob);
+            }
         }
-        s.ckpts.push_back({pos, blob});
     }
 
-    // A finished or cancelled request leaves the scheduler. With checkpoints its slot stays, idle, for a later
-    // prompt that starts with the same tokens; without any (always so without --cache-ram) it is free at once.
+    // A finished or cancelled request leaves the scheduler. With the cache on, its slot stays, idle, until
+    // another request needs the location: a later prompt that starts with the same chunks uses that KV in
+    // place. Only the KV of full prefill chunks counts; decode and the last partial chunk wrote the rest.
     void slot_finish(std::unique_ptr<GenSession> s) {
-        if (s->ckpts.empty()) { slot_release(s.get()); return; }
-        const int keep = s->ckpts.back().pos; // nothing past the deepest checkpoint can be resumed
+        if (!pcache.enabled) { slot_release(s.get()); return; }
+        if (s->cache_node >= 0) {
+            pcache.nodes[s->cache_node].pins--;
+            pcache.drop_chain(s->cache_node, true); // chunks read past the last checkpoint: nothing resumes there
+        }
+        const int N = (int)s->prompt_ids.size();
+        const int keep = s->started ? std::min(s->pf_p, (N - 1) / pf_chunk * pf_chunk) : s->cache_have;
+        if (keep == 0) { slot_release(s.get()); return; }
         s->prompt_ids.resize(keep);
         s->phase = GenSession::FINISHED;
         s->hist = {};
@@ -3274,7 +3309,7 @@ struct Qwen4IQEngine {
             }
             cur_pos = p + B;
             s.pf_p = p + B;
-            if (pcache.enabled && !is_last) cache_checkpoint(s, p + B);
+            if (pcache.enabled && !is_last) cache_extend(s, p + B);
             pool_hold(false);
         }
         if (!is_last) return false;
@@ -4050,9 +4085,12 @@ int main(int argc, char** argv) {
                        eng.slot_switches ? eng.slot_switch_ms_sum / (double)eng.slot_switches : 0.0, eng.slot_switch_ms_last);
                 if (eng.pcache.enabled) {
                     const PinnedSlabs& mem = eng.pcache.mem;
-                    printf(" idle=%zu cache_ram=%zu cache_bytes=%zu cache_entries=%zu cache_ckpts=%zu cache_hits=%llu cache_misses=%llu cache_tokens=%llu cache_evictions=%llu",
-                           eng.idle.size(), mem.budget >> 20, mem.used_bytes(), eng.idle.size(), mem.slabs.size() - mem.free_slabs.size(),
-                           (unsigned long long)eng.pcache.hits, (unsigned long long)eng.pcache.misses,
+                    printf(" idle=%zu cache_ram=%zu cache_bytes=%zu cache_entries=%zu cache_ckpts=%zu cache_kv_tokens=%zu"
+                           " cache_hits=%llu cache_slot_hits=%llu cache_misses=%llu cache_tokens=%llu cache_evictions=%llu",
+                           eng.idle.size(), mem.budget >> 20, mem.used_bytes(), eng.pcache.leaves(), eng.pcache.n_ckpts,
+                           eng.pcache.n_nodes * (size_t)eng.pcache.chunk,
+                           (unsigned long long)eng.pcache.hits, (unsigned long long)eng.pcache.slot_hits,
+                           (unsigned long long)eng.pcache.misses,
                            (unsigned long long)eng.pcache.cached_tokens, (unsigned long long)eng.pcache.evictions);
                 }
                 printf("\n");
