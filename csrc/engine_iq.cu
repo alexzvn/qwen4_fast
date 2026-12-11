@@ -4061,7 +4061,8 @@ int main(int argc, char** argv) {
         std::deque<std::unique_ptr<GenSession>> active; // round-robin order; front runs next
         auto report_done = [&](const GenSession& s, bool cancelled) {
             double pf_tps = 0.0, dec_tps = 0.0;
-            if (s.phase != GenSession::PREFILL) pf_tps = (double)s.prompt_ids.size() / s.pf_sec;
+            // prefill speed is that of the tokens read: a request that continued from the cache read fewer
+            if (s.phase != GenSession::PREFILL) pf_tps = (double)(s.prompt_ids.size() - (size_t)s.cache_start) / s.pf_sec;
             const double dec_s = (s.phase == GenSession::DECODE) ? (now_sec() - s.t_dec0) : s.dec_sec;
             if (s.out.size() > 1 && dec_s > 0.0) dec_tps = (double)(s.out.size() - 1) / dec_s;
             const double acc = (s.steps > 0 && s.spec) ? ((double)s.total_acc / s.steps) : 1.0;
