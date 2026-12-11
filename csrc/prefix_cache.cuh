@@ -43,9 +43,15 @@ namespace q4iq {
 // The drafter ring is the one part that is not bit-equal to a cold run. A cold run commits drafter context
 // only for the last 2048 positions of its own prompt, the first of those chunks partially; a checkpoint holds
 // the last 2048 positions before its boundary, committed as full chunks (prefill commits them for that
-// purpose, see ring_wants()). The drafter only proposes tokens and the target's exact verify decides them, so
-// this can change how many drafted tokens are accepted, not which tokens are replied. A prompt that misses
-// the cache ends prefill with the ring of a run without cache.
+// purpose, see ring_wants()) and, where the prompt that made it had its own window start there, partly as
+// that prompt's partial chunk. The value of a commit depends on its batch: 64 tokens or fewer take the Q8
+// path, more go through cuBLAS GEMM. So after a hit the ring rows before the boundary can differ in the last
+// bits from a cold run's, always so when the new prompt ends 1984..2047 tokens past the checkpoint (the cold
+// run then commits them as a Q8 batch). The drafter only proposes tokens and the target's exact verify
+// decides them, so this can change how many drafted tokens are accepted, not which tokens are replied.
+// Left as it is: an equal ring needs the drafter inputs of the whole chunk in every checkpoint (40 MiB more,
+// over half a checkpoint again). A prompt that misses the cache ends prefill with the ring of a run without
+// cache.
 //
 // Cache = a tree over full prompt chunks. A node at depth d stands for one token prefix of d * C tokens
 // (key: hash of its parent's key and its C tokens, verified against both) and holds
@@ -80,7 +86,8 @@ namespace q4iq {
 //
 // Memory: pinned slabs, pinned on first use up to the budget; a slab holds one checkpoint or as many kv
 // blocks as fit in that size (3 at C = 2048 with INT8 KV; where a kv block is the bigger of the two, a slab
-// is one kv block). A slab that cannot be pinned lowers the budget to what is pinned (logged). When
+// is one kv block). The budget is --cache-ram, lowered at startup to the host's available RAM less 4 GiB
+// (logged). A slab that cannot be pinned lowers the budget to what is pinned (logged). When
 // the budget is spent, the least recently used of these goes, in this order:
 //   1. a checkpoint at an earlier turn end that has a deeper node below it (only a prompt that rewrites
 //      history needs it, and it then resumes at a power-of-two boundary instead),

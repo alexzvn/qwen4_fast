@@ -3091,6 +3091,21 @@ struct Qwen4IQEngine {
     // A kv block is one chunk of every by-position buffer of the slot layout.
     void cache_init(int ram_mib, int max_ckpts) {
         if (ram_mib <= 0 || max_ckpts <= 0) return;
+        // Pinned memory cannot be swapped out, and other processes share the host: of the RAM available now,
+        // 4 GiB stay free whatever --cache-ram asks for (Linux; elsewhere the budget stands as given).
+        if (FILE* f = fopen("/proc/meminfo", "r")) {
+            const long long reserve_mib = 4096;
+            long long avail_kb = -1;
+            char line[256];
+            while (fgets(line, sizeof(line), f) && sscanf(line, "MemAvailable: %lld kB", &avail_kb) != 1) {}
+            fclose(f);
+            const long long cap_mib = std::max(0LL, avail_kb / 1024 - reserve_mib);
+            if (avail_kb >= 0 && cap_mib < ram_mib) {
+                fprintf(stderr, "[cache] --cache-ram %d lowered to %lld MiB: the host has %lld MiB available and %lld MiB of it stay free\n",
+                        ram_mib, cap_mib, avail_kb / 1024, reserve_mib);
+                ram_mib = (int)cap_mib;
+            }
+        }
         for (int i = 0; i < 30; ++i) pcache.add_part(d_gdn_state[i], 32 * 128 * 128 * sizeof(float));
         for (int i = 0; i < 30; ++i) pcache.add_part(d_gdn_conv_state[i], 3 * GDN_QKV_DIM * sizeof(float));
         pcache.add_part(d_ple_conv_state, 9 * HC_DIM * sizeof(__nv_bfloat16));
