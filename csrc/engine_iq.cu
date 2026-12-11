@@ -3192,14 +3192,11 @@ struct Qwen4IQEngine {
         } else {
             while (n_active + idle.size() > (size_t)n_slots && cache_drop_idle()) {}
         }
-        if (hit.pos == 0) { pcache.misses++; return; }
+        if (hit.pos == 0) return;
         s.cache_start = hit.pos;
         s.cache_have = best_have;
         s.cache_node = hit.node;
         pcache.nodes[hit.node].pins++;
-        pcache.hits++;
-        pcache.cached_tokens += (uint64_t)hit.pos;
-        if (best_have == hit.pos) pcache.slot_hits++;
     }
 
     // Continue at the checkpoint cache_admit() found: bring in the chunks the slot does not hold yet, then
@@ -3278,6 +3275,15 @@ struct Qwen4IQEngine {
         s.rng.seed(s.cfg.seed);
         s.t_begin = now_sec();
         reset_state();
+        if (pcache.enabled) { // counted when the request starts: one cancelled before that used nothing
+            if (s.cache_start > 0) {
+                pcache.hits++;
+                pcache.cached_tokens += (uint64_t)s.cache_start;
+                if (s.cache_have == s.cache_start) pcache.slot_hits++;
+            } else {
+                pcache.misses++;
+            }
+        }
         if (s.cache_start > 0) cache_resume(s);
         if (hybrid_offload) {
             memset(h_pf_prompt_hits, 0, sizeof(h_pf_prompt_hits));
@@ -4082,7 +4088,7 @@ int main(int argc, char** argv) {
             if (s.out.size() > 1 && dec_s > 0.0) dec_tps = (double)(s.out.size() - 1) / dec_s;
             const double acc = (s.steps > 0 && s.spec) ? ((double)s.total_acc / s.steps) : 1.0;
             printf("DONE %s %zu %.1f %.1f %.3f %s", s.id.c_str(), s.out.size(), pf_tps, dec_tps, acc, cancelled ? "cancelled" : "ok");
-            if (eng.pcache.enabled) printf(" %d", s.cache_start);
+            if (eng.pcache.enabled) printf(" %d", s.started ? s.cache_start : 0);
             printf("\n");
         };
         bool quit = false;
