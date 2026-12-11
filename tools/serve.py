@@ -232,8 +232,10 @@ def build_default_engine_cmd(
     expert_profile: Optional[str],
     slots: int = 1,
     slot_ctx: Optional[int] = None,
+    cache_ram: Optional[int] = None,
+    ctx_checkpoints: Optional[int] = None,
 ) -> Tuple[List[str], str]:
-    """Auto-detect binary, weights, KV precision, and 12 GB / 16 GB expert profile. `slots` / `slot_ctx` apply to the CUDA IQ engine."""
+    """Auto-detect binary, weights, KV precision, and 12 GB / 16 GB expert profile. `slots` / `slot_ctx` / `cache_ram` / `ctx_checkpoints` apply to the CUDA IQ engine."""
     if sys.platform == "darwin" or track == "metal":
         chip, mem_gb = detect_apple_silicon()
         metal_bin = repo_root / "qwen4_fast_metal"
@@ -335,6 +337,10 @@ def build_default_engine_cmd(
     ]
     if slots > 1:
         cmd.extend(["--slots", str(slots), "--slot-ctx", str(seq)])
+    if cache_ram is not None:
+        cmd.extend(["--cache-ram", str(cache_ram)])
+    if ctx_checkpoints is not None:
+        cmd.extend(["--ctx-checkpoints", str(ctx_checkpoints)])
     prof = expert_profile
     if not prof and 0 < vram_mb < (22000 if is_ud_iq4 else 15000):
         cand_a = repo_root / "profiles" / "expert_profile_q4ep.bin"
@@ -734,6 +740,10 @@ class EngineWorker:
                                    `T <id> ...` / `DONE <id> ...` / `ERR <id> ...` out.
       `READY`                      untagged, one request at a time (`qwen4_fast`, `qwen4_fast_metal`): no CANCEL,
                                    so an abandoned request holds the slot until the engine finishes it.
+
+    An engine with a prompt cache adds `cache_ram=MiB ctx_checkpoints=K` to READY and ends each DONE with the
+    prompt tokens it continued from instead of reading. The engine finds the cached prefix from the token ids
+    and runs the request in the idle slot that still holds the most of it, so requests carry no slot hint.
     """
 
     def __init__(
@@ -753,6 +763,8 @@ class EngineWorker:
         self.tagged = False
         self.slots = 1
         self.slot_ctx = 0
+        self.cache_ram = 0        # MiB of host RAM the engine's prompt cache may use; 0 = no cache
+        self.ctx_checkpoints = 0
         self.slot_report: Dict[str, str] = {}  # the engine's startup `[slots] key=value ...` line (state bytes, expert residency)
         self._start_mu = threading.RLock()  # engine (re)start and request registration
         self._write_mu = threading.Lock()   # engine stdin
@@ -811,11 +823,14 @@ class EngineWorker:
             self.tagged = "slots" in info
             self.slots = max(1, int(info.get("slots", 1)))
             self.slot_ctx = int(info.get("slot_ctx", 0))
+            self.cache_ram = int(info.get("cache_ram", 0))
+            self.ctx_checkpoints = int(info.get("ctx_checkpoints", 0))
             self.proc = proc
             with self._mu:
                 self._routed = proc
             threading.Thread(target=self._read_engine, args=(proc,), name="engine-reader", daemon=True).start()
-            print(f"[serve] Engine READY (weights resident in VRAM, {self.slots} slot(s)).", flush=True)
+            cache_desc = f", prompt cache {self.cache_ram} MiB" if self.cache_ram > 0 else ""
+            print(f"[serve] Engine READY (weights resident in VRAM, {self.slots} slot(s){cache_desc}).", flush=True)
 
     def stop(self) -> None:
         with self._start_mu:
@@ -884,7 +899,7 @@ class EngineWorker:
             }
 
     def engine_stat(self, timeout: float = 2.0) -> Dict[str, str]:
-        """The engine's own STAT counters (slot switches and their cost); {} for untagged engines."""
+        """The engine's own STAT counters (slot switches and their cost, prompt cache); {} for untagged engines."""
         proc = self.proc
         if not self.tagged or proc is None:
             return {}
@@ -897,6 +912,29 @@ class EngineWorker:
             except (OSError, ValueError, queue.Empty):
                 return {}
         return dict(kv.split("=", 1) for kv in reply.split() if "=" in kv)
+
+    def cache_status(self, stat: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
+        """Prompt cache counters from the engine's STAT (`stat`, or a fresh one); only `enabled` without a cache."""
+        if self.cache_ram <= 0:
+            return {"enabled": False}
+        st = self.engine_stat() if stat is None else stat
+        status: Dict[str, Any] = {"enabled": True, "ram_mib": self.cache_ram, "ctx_checkpoints": self.ctx_checkpoints}
+        if "cache_hits" not in st:
+            return status  # the engine did not answer in time
+        status.update({
+            "ram_mib": int(st["cache_ram"]),  # lower than asked for when the engine could not pin that much
+            "ram_bytes": int(st["cache_bytes"]),
+            "entries": int(st["cache_entries"]),
+            "checkpoints": int(st["cache_ckpts"]),
+            "kv_tokens": int(st["cache_kv_tokens"]),
+            "hits": int(st["cache_hits"]),
+            "slot_hits": int(st["cache_slot_hits"]),
+            "misses": int(st["cache_misses"]),
+            "cached_tokens": int(st["cache_tokens"]),
+            "evictions": int(st["cache_evictions"]),
+            "idle_slots": int(st["idle"]),
+        })
+        return status
 
     def _send_gen(self, lease: SlotLease, cmd: str, args: str) -> None:
         with self._start_mu:
@@ -959,13 +997,16 @@ class EngineWorker:
                 continue
             if kind == "DONE":
                 parts = rest.split()
-                lease.events.put(("done", {
+                stats: Dict[str, Any] = {
                     "completion_tokens": int(parts[0]) if len(parts) > 0 else 0,
                     "prefill_tps": float(parts[1]) if len(parts) > 1 else 0.0,
                     "decode_tps": float(parts[2]) if len(parts) > 2 else 0.0,
                     "avg_accept": float(parts[3]) if len(parts) > 3 else 1.0,
                     "status": parts[4] if len(parts) > 4 else "ok",
-                }))
+                }
+                if len(parts) > 5:
+                    stats["cached_tokens"] = int(parts[5])  # only an engine with a prompt cache reports it
+                lease.events.put(("done", stats))
             else:
                 lease.events.put(("err", rest))
             self._free_slot()
@@ -978,6 +1019,39 @@ class EngineWorker:
         for lease in leases:
             lease.events.put(("crash", rc))
             self._free_slot()
+
+
+def chat_usage(prompt_tokens: int, completion_tokens: int, stats: Dict[str, Any]) -> Dict[str, Any]:
+    """OpenAI chat `usage`; `stats["cached_tokens"]` (set by an engine with a prompt cache) becomes `prompt_tokens_details`."""
+    usage: Dict[str, Any] = {
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+        "total_tokens": prompt_tokens + completion_tokens,
+    }
+    if "cached_tokens" in stats:
+        usage["prompt_tokens_details"] = {"cached_tokens": int(stats["cached_tokens"])}
+    return usage
+
+
+def responses_usage(in_toks: int, out_toks: int, stats: Dict[str, Any]) -> Dict[str, Any]:
+    """OpenAI Responses `usage`, with `input_tokens_details.cached_tokens` when the engine has a prompt cache."""
+    usage: Dict[str, Any] = {"input_tokens": in_toks, "output_tokens": out_toks, "total_tokens": in_toks + out_toks}
+    if "cached_tokens" in stats:
+        usage["input_tokens_details"] = {"cached_tokens": int(stats["cached_tokens"])}
+    return usage
+
+
+def anthropic_usage(in_toks: int, out_toks: int, stats: Dict[str, Any]) -> Dict[str, int]:
+    """Anthropic `usage`. Anthropic counts prompt tokens read from a cache apart from `input_tokens`."""
+    if "cached_tokens" not in stats:
+        return {"input_tokens": in_toks, "output_tokens": out_toks}
+    cached = int(stats["cached_tokens"])
+    return {
+        "input_tokens": in_toks - cached,
+        "output_tokens": out_toks,
+        "cache_creation_input_tokens": 0,
+        "cache_read_input_tokens": cached,
+    }
 
 
 class ServerContext:
@@ -1573,13 +1647,15 @@ def make_handler(ctx: ServerContext):
                     "sampling_enabled": bool(getattr(ctx.worker, "sampling_enabled", False)),
                     "features": ["search"],
                     "slots": ctx.worker.slot_status(),
+                    "cache": ctx.worker.cache_status(),
                     "pid": os.getpid(),
                 })
                 return
             if path in ("/slots", "/v1/slots"):
                 if not self._check_auth():
                     return
-                self._send_json(200, {**ctx.worker.slot_status(), "engine": ctx.worker.engine_stat(), "vram": ctx.worker.slot_report})
+                stat = ctx.worker.engine_stat()
+                self._send_json(200, {**ctx.worker.slot_status(), "engine": stat, "cache": ctx.worker.cache_status(stat), "vram": ctx.worker.slot_report})
                 return
             if path in ("/v1/telemetry", "/telemetry", "/metrics.json"):
                 if not self._check_auth():
@@ -2012,7 +2088,7 @@ def make_handler(ctx: ServerContext):
                 self._send_json(200, {
                     "id": msg_id, "type": "message", "role": "assistant", "model": model_name,
                     "content": blocks, "stop_reason": stop_reason, "stop_sequence": None,
-                    "usage": {"input_tokens": in_toks, "output_tokens": out_toks},
+                    "usage": anthropic_usage(in_toks, out_toks, stats),
                 })
                 sys.stderr.write(
                     f"[gen] anthropic-sync prompt={in_toks} comp={out_toks} "
@@ -2156,7 +2232,9 @@ def make_handler(ctx: ServerContext):
                 out_toks = stats.get("completion_tokens", 0)
                 stop_reason = "tool_use" if has_tools else ("end_turn" if (hit_eos or out_toks < max_tokens) else "max_tokens")
                 if alive:
-                    self._send_sse_event("message_delta", {"type": "message_delta", "delta": {"stop_reason": stop_reason, "stop_sequence": None}, "usage": {"output_tokens": out_toks}})
+                    # message_start counted the whole prompt as input_tokens; the final usage corrects it for cached tokens
+                    final_usage = anthropic_usage(in_toks, out_toks, stats) if "cached_tokens" in stats else {"output_tokens": out_toks}
+                    self._send_sse_event("message_delta", {"type": "message_delta", "delta": {"stop_reason": stop_reason, "stop_sequence": None}, "usage": final_usage})
                     self._send_sse_event("message_stop", {"type": "message_stop"})
                 sys.stderr.write(
                     f"[gen] anthropic-stream prompt={in_toks} comp={out_toks} "
@@ -2315,7 +2393,7 @@ def make_handler(ctx: ServerContext):
                 self._send_json(200, {
                     "id": resp_id, "object": "response", "created_at": created, "status": "completed",
                     "model": model_name, "output": output_items, "output_text": out_text,
-                    "usage": {"input_tokens": in_toks, "output_tokens": out_toks, "total_tokens": in_toks + out_toks},
+                    "usage": responses_usage(in_toks, out_toks, stats),
                 })
                 sys.stderr.write(
                     f"[gen] responses-sync prompt={in_toks} comp={out_toks} "
@@ -2431,7 +2509,7 @@ def make_handler(ctx: ServerContext):
                         "response": {
                             "id": resp_id, "object": "response", "created_at": created, "status": "completed",
                             "model": model_name, "output": final_items, "output_text": acc_text,
-                            "usage": {"input_tokens": in_toks, "output_tokens": out_toks, "total_tokens": in_toks + out_toks},
+                            "usage": responses_usage(in_toks, out_toks, stats),
                         },
                     })
                 sys.stderr.write(
@@ -2684,11 +2762,7 @@ def make_handler(ctx: ServerContext):
                     if json_ok is not None:
                         final_chunk["qwen4_response_format"] = {"type": resp_fmt["type"], "valid_json": json_ok}
                     if include_usage:
-                        final_chunk["usage"] = {
-                            "prompt_tokens": prompt_tok_count,
-                            "completion_tokens": comp_tokens,
-                            "total_tokens": prompt_tok_count + comp_tokens,
-                        }
+                        final_chunk["usage"] = chat_usage(prompt_tok_count, comp_tokens, stats)
                     self._send_sse(final_chunk)
                     try:
                         self.wfile.write(b"data: [DONE]\n\n")
@@ -2838,11 +2912,7 @@ def make_handler(ctx: ServerContext):
                 "created": created,
                 "model": model_name,
                 "choices": [{"index": 0, "message": msg, "finish_reason": finish_reason}],
-                "usage": {
-                    "prompt_tokens": prompt_tok_count,
-                    "completion_tokens": comp_tokens,
-                    "total_tokens": prompt_tok_count + comp_tokens,
-                },
+                "usage": chat_usage(prompt_tok_count, comp_tokens, stats),
                 "timings": {
                     "prefill_tokens_per_second": round(float(stats.get("prefill_tps", 0.0)), 2),
                     "decode_tokens_per_second": round(float(stats.get("decode_tps", 0.0)), 2),
@@ -2901,6 +2971,8 @@ def main() -> None:
     ap.add_argument("--engine-cmd", default=None, help="Advanced: override exact engine command (must support --serve-stdin protocol)")
     ap.add_argument("--slots", type=int, default=1, help="Requests generated at the same time on one GPU (CUDA IQ engine; default: 1). Each slot keeps its own context in VRAM")
     ap.add_argument("--slot-ctx", type=int, default=None, help="Context window of each slot in tokens (default: --max-seq, or 32768 when --slots > 1)")
+    ap.add_argument("--cache-ram", type=int, default=None, help="Host RAM in MiB for the engine's prompt cache, so a later request with the same prompt prefix does not read it again (CUDA IQ engine; engine default: 6144; 0 = off)")
+    ap.add_argument("--ctx-checkpoints", type=int, default=None, help="Most points in one cached prompt that a later request can resume from (engine default: 8)")
     ap.add_argument("--max-queue", type=int, default=32, help="Requests that may wait for a free slot; further ones get HTTP 429 (default: 32)")
     ap.add_argument("--queue-timeout", type=float, default=120.0, help="Seconds a request may wait for a free slot before HTTP 503 (default: 120)")
     args = ap.parse_args()
@@ -2954,6 +3026,8 @@ def main() -> None:
             expert_profile=args.expert_profile,
             slots=args.slots,
             slot_ctx=args.slot_ctx,
+            cache_ram=args.cache_ram,
+            ctx_checkpoints=args.ctx_checkpoints,
         )
 
     eff_max_seq = 65536
@@ -3011,6 +3085,9 @@ def main() -> None:
     if args.slots > 1 and worker.slots != args.slots:
         print(f"[serve] WARNING: --slots {args.slots} ignored: this engine serves {worker.slots} request(s) at a time "
               "(parallel slots need the CUDA IQ engine, qwen4_fast_iq).", flush=True)
+    if (args.cache_ram or 0) > 0 and worker.cache_ram == 0:
+        print(f"[serve] WARNING: --cache-ram {args.cache_ram} ignored: this engine runs without a prompt cache "
+              "(it needs the CUDA IQ engine, qwen4_fast_iq, and room for one checkpoint).", flush=True)
     if worker.slot_ctx > 0:
         eff_max_seq = worker.slot_ctx  # the engine's own per-request context limit
 
@@ -3057,6 +3134,7 @@ def main() -> None:
         f"  Backend  : {backend_desc}\n"
         f"  Context  : {eff_max_seq:,} tok · Mode: {args.mode} · reasoning={args.reasoning_effort}\n"
         f"  Slots    : {worker.slots} parallel · queue {worker.max_queue} · wait up to {worker.queue_timeout:g}s\n"
+        f"  Cache    : {f'{worker.cache_ram:,} MiB host RAM · {worker.ctx_checkpoints} checkpoints per prompt' if worker.cache_ram > 0 else 'off'}\n"
         f"  Sampling : {samp_desc}\n",
         flush=True,
     )
