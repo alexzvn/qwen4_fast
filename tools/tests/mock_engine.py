@@ -188,6 +188,9 @@ def main() -> int:
     else:
         send(f"[slots] slots={n_slots} slot_ctx={args.slot_ctx} kv=INT8 per_slot_state_mib=423.0 total_state_mib={423.0 * n_slots:.1f} "
              f"experts_resident=10240/10240 expert_offload=none vram_used_mib=21000 vram_total_mib=24576")
+        if cache:
+            send(f"[cache] cache_ram_mib={cache.ram_mib} ctx_checkpoints={cache.max_ckpts} checkpoint_mib=1.0 kv_chunk_mib=0.00 "
+                 f"kv_bytes_per_token=0 chunk={args.prefill_chunk}")
         send(f"READY slots={ready_slots} slot_ctx={args.slot_ctx}"
              + (f" cache_ram={cache.ram_mib} ctx_checkpoints={cache.max_ckpts}" if cache else ""))
 

@@ -766,6 +766,7 @@ class EngineWorker:
         self.cache_ram = 0        # MiB of host RAM the engine's prompt cache may use; 0 = no cache
         self.ctx_checkpoints = 0
         self.slot_report: Dict[str, str] = {}  # the engine's startup `[slots] key=value ...` line (state bytes, expert residency)
+        self.cache_report: Dict[str, str] = {}  # the engine's startup `[cache] key=value ...` line (checkpoint and KV sizes)
         self._start_mu = threading.RLock()  # engine (re)start and request registration
         self._write_mu = threading.Lock()   # engine stdin
         self._stat_mu = threading.Lock()
@@ -818,6 +819,8 @@ class EngineWorker:
                     break
                 if s.startswith("[slots] "):
                     self.slot_report = dict(kv.split("=", 1) for kv in s.split()[1:] if "=" in kv)
+                if s.startswith("[cache] "):
+                    self.cache_report = dict(kv.split("=", 1) for kv in s.split()[1:] if "=" in kv)
                 if s:
                     print(f"[engine] {s}", flush=True)
             self.tagged = "slots" in info
@@ -919,6 +922,9 @@ class EngineWorker:
             return {"enabled": False}
         st = self.engine_stat() if stat is None else stat
         status: Dict[str, Any] = {"enabled": True, "ram_mib": self.cache_ram, "ctx_checkpoints": self.ctx_checkpoints}
+        if "checkpoint_mib" in self.cache_report:
+            status["checkpoint_mib"] = float(self.cache_report["checkpoint_mib"])
+            status["kv_bytes_per_token"] = int(float(self.cache_report["kv_bytes_per_token"]))
         if "cache_hits" not in st:
             return status  # the engine did not answer in time
         status.update({

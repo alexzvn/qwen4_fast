@@ -132,6 +132,7 @@ class Counters(CacheCase):
             {"enabled": True, "ram_mib": 64, "hits": 1, "misses": 1, "cached_tokens": last_boundary(n), "entries": 1, "evictions": 0},
         )
         self.assertGreater(cache["ram_bytes"], 0)
+        self.assertEqual((cache["checkpoint_mib"], cache["kv_bytes_per_token"]), (1.0, 0))  # sizes from the engine's startup report
         status, slots = self.srv.get("/slots")
         self.assertEqual(status, 200)
         self.assertEqual(slots["cache"], cache)
